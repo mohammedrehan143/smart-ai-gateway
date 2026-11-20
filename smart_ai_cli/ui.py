@@ -177,11 +177,9 @@ def print_chat_metadata(
     lines.append(
         f"[dim]Mock Mode:[/] {mock_indicator} • [dim]Latency:[/] [cyan]{latency_ms}ms[/] • [dim]Tokens:[/] {tok_str} • [dim]Cost:[/] [bold cyan]{cost_str}[/]"
     )
-    if trace_str or cache_badge:
-        lines.append(f"{trace_str}{cache_badge}".strip())
-
     summary_text = "\n".join(lines)
-    panel = Panel(summary_text, border_style="dim", expand=False)
+    panel_subtitle = f"{trace_str}{cache_badge}".strip() if (trace_str or cache_badge) else None
+    panel = Panel(summary_text, border_style="dim", expand=False, subtitle=panel_subtitle, subtitle_align="right")
     if indent > 0:
         console.print(Padding(panel, (0, 0, 0, indent)))
     else:

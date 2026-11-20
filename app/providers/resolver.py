@@ -190,8 +190,13 @@ class DynamicProviderAdapter(BaseProviderAdapter):
                 "Strong Agent API key is not configured. Please configure your Strong Agent provider and API key in Agent Settings (or run 'smartai login' / set OPENAI_API_KEY)."
             )
 
-        # 5. Cheap tier in test suite
-        if is_mock_mode_explicitly_enabled():
+        # 5. Cheap tier in test suite, local dev, or when mock is configured
+        if (
+            is_mock_mode_explicitly_enabled()
+            or getattr(settings, "ENABLE_MOCK_GATEWAY", False)
+            or getattr(settings, "APP_ENV", "") != "production"
+            or (cfg and cfg.is_enabled and (cfg.provider == "mock" or "mock" in (cfg.model_id or "").lower()))
+        ):
             return self._mock_adapter
 
         raise ProviderAuthError(
