@@ -402,7 +402,10 @@ class ChatOrchestrator:
                         fallback_used = is_fallback
                         break
                     except GatewayError as ge:
-                        last_error = ge
+                        from app.core.errors import ProviderAuthError
+
+                        if not (is_fallback and isinstance(ge, ProviderAuthError) and last_error is not None):
+                            last_error = ge
                         attempt_status = "failure"
                         error_cat = ge.error_type
                         http_st = ge.status_code

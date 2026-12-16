@@ -112,3 +112,34 @@ async def test_fallback_to_alternate_model(async_client: AsyncClient, test_repo:
     assert data["routing"]["fallback_used"] is True
     assert data["model"] == settings.FALLBACK_MODEL_ALIAS
     assert "fallback model" in data["choices"][0]["message"]["content"]
+
+
+@pytest.mark.asyncio
+async def test_weak_mode_preserves_weak_error_when_strong_fallback_unconfigured(
+    async_client: AsyncClient, test_repo: SqliteTraceRepository
+):
+    from app.core.errors import ProviderAuthError, RateLimitError
+
+    class WeakFailStrongUnconfiguredAdapter(BaseProviderAdapter):
+        @property
+        def provider_name(self) -> str:
+            return "mock"
+
+        async def generate(self, messages, parameters, model_alias, timeout_seconds=30.0, **kwargs):
+            if "strong" in model_alias:
+                raise ProviderAuthError("Strong Agent API key is not configured.")
+            raise RateLimitError("Weak Agent rate limit reached")
+
+    orch = ChatOrchestrator(repository=test_repo, default_adapter=WeakFailStrongUnconfiguredAdapter())
+    app.dependency_overrides[get_orchestrator] = lambda: orch
+
+    payload = {
+        "messages": [{"role": "user", "content": "hy"}],
+        "routing": {"policy": "always_cheap", "mode": "fast"},
+        "mode": "fast",
+    }
+    resp = await async_client.post("/v1/chat", json=payload)
+    assert resp.status_code == 429
+    body = resp.json()
+    assert "Weak Agent rate limit reached" in body["error"]["message"]
+    assert "Strong Agent API key is not configured" not in body["error"]["message"]

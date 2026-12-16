@@ -12,6 +12,7 @@ from agents import (
     default_execution_engine,
     default_provider_manager,
 )
+from agents.provider_manager import resolve_provider_model_id
 from app.api.deps import AuthenticatedUser, get_authenticated_user, verify_gateway_auth
 from app.domain.multilingual import build_multilingual_instruction
 
@@ -27,7 +28,7 @@ class AgentConfigureRequest(BaseModel):
     agent_type: Literal["weak", "strong"] = Field(..., description="Agent tier to configure: weak or strong")
     provider: str = Field(..., description="Provider name: openai, groq, google, anthropic, openai_compatible")
     api_key: str = Field(..., min_length=3, description="Provider API key to securely encrypt and store")
-    model_id: str = Field(..., min_length=1, description="Model ID (e.g. llama-3.1-8b-instant, gpt-4o)")
+    model_id: Optional[str] = Field(None, description="Model ID (auto-filled from provider defaults if omitted)")
     base_url: Optional[str] = Field(None, description="Custom endpoint base URL if applicable")
     temperature: float = Field(0.2, ge=0.0, le=2.0, description="Sampling temperature")
     max_tokens: int = Field(1024, ge=1, le=128000, description="Maximum completion tokens")
@@ -37,7 +38,7 @@ class AgentConfigureRequest(BaseModel):
 class AgentTestRequest(BaseModel):
     provider: str = Field(..., description="Provider name")
     api_key: Optional[str] = Field(None, description="API key to test (if omitted, uses saved key)")
-    model_id: str = Field(..., description="Model ID to test")
+    model_id: Optional[str] = Field(None, description="Model ID to test (auto-filled from provider defaults if omitted)")
     base_url: Optional[str] = Field(None, description="Custom endpoint base URL")
     agent_type: Optional[Literal["weak", "strong"]] = Field(None, description="Optional agent type to test saved key")
 
@@ -93,12 +94,13 @@ async def configure_agent(
     x_user_id: Optional[str] = Header(None, alias="X-User-ID"),
 ) -> Dict[str, Any]:
     effective_user = _resolve_effective_user(user, x_user_id)
+    resolved_model_id = resolve_provider_model_id(payload.provider, payload.model_id, payload.agent_type)
     config = default_credential_manager.store_agent_config(
         user_id=effective_user,
         agent_type=payload.agent_type,
         provider=payload.provider,
         api_key=payload.api_key,
-        model_id=payload.model_id,
+        model_id=resolved_model_id,
         base_url=payload.base_url,
         temperature=payload.temperature,
         max_tokens=payload.max_tokens,
@@ -155,10 +157,11 @@ async def test_agent_connection(
             detail="API Key is required to test connection.",
         )
 
+    resolved_model_id = resolve_provider_model_id(payload.provider, payload.model_id, payload.agent_type)
     res = await default_provider_manager.test_connection(
         provider=payload.provider,
         api_key=api_key,
-        model_id=payload.model_id,
+        model_id=resolved_model_id,
         base_url=payload.base_url,
     )
     return res

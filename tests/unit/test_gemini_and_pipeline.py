@@ -120,3 +120,36 @@ async def test_stream_execute_reads_error_body_without_response_not_read():
                 pass
     finally:
         await pm.aclose()
+
+
+@pytest.mark.asyncio
+async def test_gemini_default_model_resolution_when_omitted():
+    from agents.provider_manager import resolve_provider_model_id
+
+    assert resolve_provider_model_id("google", "", "weak") == "gemini-2.5-flash"
+    assert resolve_provider_model_id("google", None, "strong") == "gemini-2.5-pro"
+    assert resolve_provider_model_id("gemini", "models/gemini-2.5-flash") == "gemini-2.5-flash"
+
+    seen_models = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        payload = json.loads(request.content.decode("utf-8"))
+        seen_models.append(payload["model"])
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "pong"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+            },
+        )
+
+    pm = ProviderManager()
+    pm._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        res = await pm.test_connection(provider="google", api_key="AIzaSyTestKey123", model_id="", agent_type="strong")
+        assert res["success"] is True
+        assert seen_models == ["gemini-2.5-pro"]
+    finally:
+        await pm.aclose()

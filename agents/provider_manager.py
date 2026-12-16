@@ -34,6 +34,30 @@ PROVIDER_DEFAULT_BASE_URLS = {
     "openai_compatible": "https://api.openai.com/v1",
 }
 
+PROVIDER_DEFAULT_MODELS = {
+    "openai": {"weak": "gpt-4o-mini", "strong": "gpt-4o"},
+    "groq": {"weak": "llama-3.1-8b-instant", "strong": "llama-3.3-70b-versatile"},
+    "google": {"weak": "gemini-2.5-flash", "strong": "gemini-2.5-pro"},
+    "gemini": {"weak": "gemini-2.5-flash", "strong": "gemini-2.5-pro"},
+    "anthropic": {"weak": "claude-3-haiku-20240307", "strong": "claude-3-5-sonnet-20241022"},
+    "mock": {"weak": "mock-cheap", "strong": "mock-strong"},
+}
+
+
+def resolve_provider_model_id(provider: str, model_id: Optional[str], agent_type: Optional[str] = None) -> str:
+    """Returns a valid model ID for the provider, filling sensible defaults if omitted."""
+    p = (provider or "openai").lower().strip()
+    cleaned = (model_id or "").strip()
+    if p in ("google", "gemini") and cleaned.startswith("models/"):
+        cleaned = cleaned[len("models/") :]
+    if not cleaned or (p in ("google", "gemini") and not cleaned.lower().startswith("gemini")):
+        tier_key = "strong" if agent_type == "strong" else "weak"
+        defaults = PROVIDER_DEFAULT_MODELS.get(p)
+        if defaults:
+            return defaults[tier_key]
+        return "gpt-4o-mini"
+    return cleaned
+
 
 @dataclass
 class ProviderResponse:
@@ -165,16 +189,18 @@ class ProviderManager:
         self,
         provider: str,
         api_key: str,
-        model_id: str,
+        model_id: Optional[str] = None,
         base_url: Optional[str] = None,
+        agent_type: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Runs a minimal connectivity and credential verification probe."""
         start = time.time()
+        resolved_model = resolve_provider_model_id(provider, model_id, agent_type)
         if provider.lower().strip() == "mock":
             return {
                 "success": True,
                 "latency_ms": 1,
-                "message": f"Successfully verified connection to mock ({model_id})",
+                "message": f"Successfully verified connection to mock ({resolved_model})",
                 "sample_response": "Mock probe ok",
             }
 
@@ -183,7 +209,7 @@ class ProviderManager:
             res = await self.execute(
                 provider=provider,
                 api_key=api_key,
-                model_id=model_id,
+                model_id=resolved_model,
                 messages=test_messages,
                 temperature=0.0,
                 max_tokens=5,
@@ -194,7 +220,7 @@ class ProviderManager:
             return {
                 "success": True,
                 "latency_ms": elapsed_ms,
-                "message": f"Successfully verified connection to {provider} ({model_id})",
+                "message": f"Successfully verified connection to {provider} ({resolved_model})",
                 "sample_response": res.content[:60],
             }
         except Exception as exc:
@@ -221,6 +247,7 @@ class ProviderManager:
     ) -> ProviderResponse:
         """Executes a real prompt completion with exponential backoff and circuit breaker tracking."""
         p = provider.lower().strip()
+        model_id = resolve_provider_model_id(p, model_id)
         attempts_limit = max_attempts or getattr(settings, "MAX_PROVIDER_ATTEMPTS", 3)
         last_exception: Optional[Exception] = None
 

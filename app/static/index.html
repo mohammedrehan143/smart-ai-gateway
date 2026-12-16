@@ -2540,7 +2540,11 @@
         async function testAgentProbe(agent) {
             const provider = document.getElementById(`${agent}-provider`).value;
             const api_key = document.getElementById(`${agent}-key`).value.trim();
-            const model_id = document.getElementById(`${agent}-model`).value.trim();
+            let model_id = document.getElementById(`${agent}-model`).value.trim();
+            if (!model_id && provider === 'google') {
+                model_id = agent === 'weak' ? 'gemini-2.5-flash' : 'gemini-2.5-pro';
+                document.getElementById(`${agent}-model`).value = model_id;
+            }
             const base_url = document.getElementById(`${agent}-base-url`).value.trim() || null;
             const statusDiv = document.getElementById(`${agent}-probe-status`);
 
