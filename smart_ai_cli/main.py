@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import List, Optional
+import click
 import typer
+from typer.core import TyperGroup
 
 try:
     from dotenv import load_dotenv
@@ -19,17 +21,30 @@ from smart_ai_cli.commands.config import app as config_app
 from smart_ai_cli.commands.cost import cost_cmd
 from smart_ai_cli.commands.login import login_cmd, logout_cmd
 from smart_ai_cli.commands.models import models_cmd
+from smart_ai_cli.commands.orchestrate import agents_cmd as orch_agents_cmd
 from smart_ai_cli.commands.orchestrate import app as orchestrate_app
 from smart_ai_cli.commands.route import route_cmd
 from smart_ai_cli.commands.status import status_cmd
 from smart_ai_cli.commands.task import do_cmd, task_cmd
 from smart_ai_cli.commands.usage import usage_cmd
+from smart_ai_cli.native_runner import execute_native_prompt
 from smart_ai_cli.ui import console
+
+
+class SmartAIGroup(TyperGroup):
+    """Custom TyperGroup allowing `smartai "your prompt"` alongside all subcommands."""
+
+    def resolve_command(self, ctx: click.Context, args: List[str]):
+        if args and not args[0].startswith("-") and args[0] not in self.commands:
+            return "_native_prompt", self.commands["_native_prompt"], args
+        return super().resolve_command(ctx, args)
+
 
 app = typer.Typer(
     name=__app_name__,
+    cls=SmartAIGroup,
     help="Smart AI CLI - Production Developer Command-Line Interface for Smart AI Gateway.",
-    no_args_is_help=True,
+    no_args_is_help=False,
     add_completion=False,
 )
 
@@ -40,8 +55,9 @@ def version_callback(value: bool) -> None:
         raise typer.Exit()
 
 
-@app.callback()
+@app.callback(invoke_without_command=True)
 def main(
+    ctx: typer.Context,
     version: Optional[bool] = typer.Option(
         None,
         "--version",
@@ -50,9 +66,58 @@ def main(
         callback=version_callback,
         is_eager=True,
     ),
+    mode: Optional[str] = typer.Option(
+        None,
+        "--mode",
+        "-m",
+        help="Execution mode for native prompts: normal, auto, or orchestrate.",
+    ),
+    agents: bool = typer.Option(
+        False,
+        "--agents",
+        help="List registered orchestration agents and exit.",
+    ),
+    status: bool = typer.Option(
+        False,
+        "--status",
+        help="Check gateway status and exit.",
+    ),
 ) -> None:
     """Smart AI CLI: Developer Command-Line Interface for Smart AI Gateway."""
-    pass
+    ctx.ensure_object(dict)
+    ctx.obj["mode"] = mode
+
+    if ctx.invoked_subcommand is not None:
+        return
+
+    if agents:
+        orch_agents_cmd()
+        raise typer.Exit()
+
+    if status:
+        status_cmd()
+        raise typer.Exit()
+
+    console.print(ctx.get_help())
+
+
+@app.command("_native_prompt", hidden=True)
+def _native_prompt_cmd(
+    ctx: typer.Context,
+    prompt_parts: List[str] = typer.Argument(..., help="Prompt text to execute."),
+    mode: Optional[str] = typer.Option(
+        None,
+        "--mode",
+        "-m",
+        help="Execution mode for native prompts: normal, auto, or orchestrate.",
+    ),
+) -> None:
+    prompt_text = " ".join(prompt_parts).strip()
+    if not prompt_text:
+        console.print(ctx.find_root().get_help())
+        raise typer.Exit()
+    effective_mode = mode if mode is not None else (ctx.obj or {}).get("mode")
+    execute_native_prompt(prompt_text, mode=effective_mode)
 
 
 # Register individual top-level commands

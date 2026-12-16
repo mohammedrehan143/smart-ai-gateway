@@ -47,6 +47,7 @@ def config_cmd(
         {
             "Config File": str(CONFIG_FILE),
             "gateway_url": cfg.gateway_url,
+            "execution_mode": cfg.execution_mode,
             "default_policy": cfg.default_policy,
             "default_temperature": cfg.default_temperature,
             "timeout_seconds": f"{cfg.timeout_seconds}s",
@@ -63,6 +64,11 @@ def _set_config_value(key: str, value: str) -> None:
             parsed_val: Any = float(value)
         elif key == "stream_output":
             parsed_val = value.lower() in ("true", "1", "yes")
+        elif key == "execution_mode":
+            if value not in ("normal", "auto", "orchestrate"):
+                print_error("execution_mode must be one of: 'normal', 'auto', 'orchestrate'")
+                raise typer.Exit(code=1)
+            parsed_val = value
         elif key == "default_policy":
             if value not in ("adaptive", "always_cheap", "always_strong"):
                 print_error("Policy must be one of: 'adaptive', 'always_cheap', 'always_strong'")
