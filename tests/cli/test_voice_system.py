@@ -63,6 +63,7 @@ def _make_mock_session(
 
     state = VoiceState(
         language=language,
+        muted=False,
         execution_mode=execution_mode,
         intelligence_mode=intelligence_mode,
     )
@@ -379,3 +380,29 @@ def test_clean_text_and_vad_basics():
     vad = VoiceActivityDetector(sensitivity=0.5)
     assert vad.is_speech(np.zeros(480, dtype=np.float32)) is False
     assert vad.is_speech(np.full(480, 0.2, dtype=np.float32)) is True
+
+
+def test_one_way_voice_input_default_text_only_and_spoken_stop(capsys):
+    # Default VoiceState is one-way (muted=True): recognizes speech, returns text, keeps listening
+    default_state = VoiceState(language="en")
+    assert default_state.muted is True
+
+    session, _, agent_runner, audio, stt, tts = _make_mock_session(language="en")
+    session.state.muted = True
+    session.state.active = True
+    stt.transcribe.return_value = TranscriptionResult(text="Hello gateway", language="en")
+
+    keep = session.process_turn(pre_captured_audio=[0.1] * 1600)
+    assert keep is True
+    agent_runner.execute_interactive_turn.assert_called_once()
+    tts.synthesize_or_speak.assert_not_called()
+
+    # Spoken "stop" exits voice mode and does not call the LLM
+    agent_runner.execute_interactive_turn.reset_mock()
+    stt.transcribe.return_value = TranscriptionResult(text="Stop.", language="en")
+    keep_after_stop = session.process_turn(pre_captured_audio=[0.1] * 1600)
+    assert keep_after_stop is False
+    assert session.state.active is False
+    agent_runner.execute_interactive_turn.assert_not_called()
+    out = capsys.readouterr().out
+    assert "Stop command recognized" in out

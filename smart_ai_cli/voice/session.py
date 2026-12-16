@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 import threading
 import time
@@ -39,7 +40,7 @@ def _lang_display_name(code: str) -> str:
 @dataclass
 class VoiceState:
     language: str = "auto"
-    muted: bool = False
+    muted: bool = True
     active: bool = False
     capture_mode: str = "continuous"  # continuous | push
     execution_mode: str = "auto"
@@ -191,31 +192,38 @@ class VoiceSession:
             return False
 
         console.print(f"{VOICE_INDENT}Microphone initialized ({self.mic_status.input_device_name}).")
-        self.tts_status = self.tts.initialize()
-        if self.tts_status.active_engine == "unavailable":
-            console.print(
-                f"{VOICE_INDENT}[bold yellow]▲[/] TTS unavailable ({self.tts_status.mithi_error or 'no voice found'}). "
-                "Continuing with text-only responses."
-            )
-        elif self.tts_status.active_engine == "system":
-            if self.state.language == "hi" and not self.tts_status.system_has_hi:
+        if not self.state.muted:
+            self.tts_status = self.tts.initialize()
+            if self.tts_status.active_engine == "unavailable":
                 console.print(
-                    f"{VOICE_INDENT}[bold yellow]▲[/] No Hindi system voice is installed; Hindi speech output will be skipped."
+                    f"{VOICE_INDENT}[bold yellow]▲[/] TTS unavailable ({self.tts_status.mithi_error or 'no voice found'}). "
+                    "Continuing with text-only responses."
                 )
+            elif self.tts_status.active_engine == "system":
+                if self.state.language == "hi" and not self.tts_status.system_has_hi:
+                    console.print(
+                        f"{VOICE_INDENT}[bold yellow]▲[/] No Hindi system voice is installed; Hindi speech output will be skipped."
+                    )
 
         self.state.active = True
         self.audio.reset_stop()
+        output_mode = "Text Only (one-way voice input)" if self.state.muted else "Text + Spoken Output"
         console.print(
             f"\n{VOICE_INDENT}[bold green]Voice Agent: ACTIVE[/]\n"
             f"{VOICE_INDENT}Language: [bold magenta]{_lang_display_name(self.state.language)}[/]\n"
             f"{VOICE_INDENT}Execution Mode: [bold]{self.state.execution_mode.upper()}[/]\n"
             f"{VOICE_INDENT}Intelligence: [bold]{self.state.intelligence_mode.upper()}[/]\n"
             f"{VOICE_INDENT}Capture Mode: [bold]{self.state.capture_mode.title()}[/]\n"
+            f"{VOICE_INDENT}Output Mode: [bold]{output_mode}[/]\n"
         )
         if self.state.capture_mode == "push":
-            console.print(f"{VOICE_INDENT}[bold cyan]Push-to-talk ready.[/] [dim](Press Enter to start/stop speaking, or /voice stop)[/dim]")
+            console.print(
+                f"{VOICE_INDENT}[bold cyan]Push-to-talk ready.[/] [dim](Press Enter to start/stop speaking, say 'stop', or type /voice stop)[/dim]"
+            )
         else:
-            console.print(f"{VOICE_INDENT}[bold cyan]Listening...[/] [dim](Type /voice stop or press Ctrl+C to exit)[/dim]")
+            console.print(
+                f"{VOICE_INDENT}[bold cyan]Listening...[/] [dim](Say 'stop', type /voice stop, or press Ctrl+C to return to normal CLI)[/dim]"
+            )
         return True
 
     def stop(self) -> None:
@@ -357,6 +365,13 @@ class VoiceSession:
         recognized = (result.text or "").strip()
         if not recognized:
             return self.state.active
+
+        # Spoken "stop" command exits voice mode and returns to the normal CLI
+        normalized_cmd = re.sub(r"[^\w\u0900-\u097F]+", "", recognized.lower())
+        if normalized_cmd in ("stop", "स्टॉप"):
+            console.print(f"\n{VOICE_INDENT}[bold yellow]Stop command recognized.[/] Returning to normal CLI...")
+            self.stop()
+            return False
 
         # Prevent accidental duplicate submissions within 2 seconds
         now = time.monotonic()
