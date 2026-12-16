@@ -197,3 +197,38 @@ async def test_gateway_streaming_sse(async_client: AsyncClient, monkeypatch):
     assert "token" in text
     assert "Streamed" in text
     assert "done" in text
+
+
+@pytest.mark.asyncio
+async def test_discover_agent_models_endpoint_and_ui_refresh(async_client: AsyncClient, monkeypatch):
+    async def mock_discover(self, provider, api_key, base_url=None, agent_type=None, force_refresh=False):
+        assert api_key == "AIzaSyMockDiscoverKey"
+        return {
+            "provider": provider,
+            "api_version": "v1beta",
+            "models": [
+                {"id": "gemini-3.8-flash", "display_name": "Gemini 3.8 Flash", "supported_methods": ["generateContent"]},
+                {"id": "gemini-2.5-flash", "display_name": "Gemini 2.5 Flash", "supported_methods": ["generateContent"]},
+            ],
+            "model_ids": ["gemini-3.8-flash", "gemini-2.5-flash"],
+            "preferred_model": "gemini-3.8-flash",
+            "cached": False,
+        }
+
+    monkeypatch.setattr(ProviderManager, "discover_models", mock_discover)
+
+    res = await async_client.post(
+        "/api/agents/models/discover",
+        json={"provider": "google", "api_key": "AIzaSyMockDiscoverKey", "agent_type": "weak", "force_refresh": True},
+    )
+    assert res.status_code == 200
+    data = res.json()
+    assert data["api_version"] == "v1beta"
+    assert data["preferred_model"] == "gemini-3.8-flash"
+    assert "AIzaSyMockDiscoverKey" not in res.text
+
+    ui_res = await async_client.get("/")
+    assert ui_res.status_code == 200
+    assert "refreshAgentModels" in ui_res.text
+    assert 'id="weak-model-select"' in ui_res.text
+    assert 'id="strong-model-select"' in ui_res.text

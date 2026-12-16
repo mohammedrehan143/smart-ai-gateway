@@ -43,6 +43,14 @@ class AgentTestRequest(BaseModel):
     agent_type: Optional[Literal["weak", "strong"]] = Field(None, description="Optional agent type to test saved key")
 
 
+class AgentModelDiscoverRequest(BaseModel):
+    provider: str = Field(..., description="Provider name: google, openai, groq, anthropic")
+    api_key: Optional[str] = Field(None, description="Optional API key (if omitted, uses saved key)")
+    base_url: Optional[str] = Field(None, description="Optional custom base URL")
+    agent_type: Optional[Literal["weak", "strong"]] = Field(None, description="Optional agent tier for default selection")
+    force_refresh: bool = Field(False, description="Bypass model discovery cache")
+
+
 class GatewayExecuteRequest(BaseModel):
     prompt: str = Field(..., min_length=1, description="User prompt to classify, route, and execute")
     mode: Optional[str] = Field(
@@ -165,6 +173,47 @@ async def test_agent_connection(
         base_url=payload.base_url,
     )
     return res
+
+
+@router.post(
+    "/api/agents/models/discover",
+    status_code=status.HTTP_200_OK,
+    summary="Discover live available models for a provider API key (with caching)",
+)
+async def discover_agent_models(
+    payload: AgentModelDiscoverRequest,
+    user: AuthenticatedUser = Depends(get_authenticated_user),
+    x_user_id: Optional[str] = Header(None, alias="X-User-ID"),
+) -> Dict[str, Any]:
+    effective_user = _resolve_effective_user(user, x_user_id)
+    api_key = payload.api_key
+    base_url = payload.base_url
+    if (not api_key or "..." in api_key or api_key == "********") and payload.agent_type:
+        saved = default_credential_manager.get_agent_config(effective_user, payload.agent_type)
+        if saved:
+            api_key = saved.get_plaintext_key()
+            if not base_url:
+                base_url = saved.base_url
+
+    if not api_key and payload.provider.lower().strip() != "mock":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="API Key is required to discover available models.",
+        )
+
+    try:
+        return await default_provider_manager.discover_models(
+            provider=payload.provider,
+            api_key=api_key or "",
+            base_url=base_url,
+            agent_type=payload.agent_type,
+            force_refresh=payload.force_refresh,
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        )
 
 
 @router.delete(

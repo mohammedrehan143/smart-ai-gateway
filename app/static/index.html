@@ -1327,8 +1327,12 @@
                             </select>
                         </div>
                         <div class="form-group">
-                            <label>Model ID</label>
-                            <input type="text" id="weak-model" value="openai/gpt-oss-120b" placeholder="Model alias">
+                            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+                                <label style="margin:0;">Model ID</label>
+                                <button type="button" class="btn-modal" onclick="refreshAgentModels('weak', true)" style="padding:2px 8px; font-size:0.72rem;" title="Refresh available models from provider">🔄 Refresh Models</button>
+                            </div>
+                            <select id="weak-model-select" aria-label="Available Weak Models" onchange="if(this.value) document.getElementById('weak-model').value=this.value;" style="width:100%; margin-bottom:6px; display:none;"></select>
+                            <input type="text" id="weak-model" value="openai/gpt-oss-120b" placeholder="Model alias (or click Refresh Models)">
                             <div class="preset-chips-row">
                                 <span class="preset-chip" onclick="setPresetModel('weak', 'openai/gpt-oss-120b', 1.0, 2048)">⚡ openai/gpt-oss-120b</span>
                                 <span class="preset-chip" onclick="setPresetModel('weak', 'llama-3.1-8b-instant', 0.2, 1024)">llama-3.1-8b</span>
@@ -1380,8 +1384,12 @@
                             </select>
                         </div>
                         <div class="form-group">
-                            <label>Model ID</label>
-                            <input type="text" id="strong-model" value="gpt-4o" placeholder="Model alias">
+                            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+                                <label style="margin:0;">Model ID</label>
+                                <button type="button" class="btn-modal" onclick="refreshAgentModels('strong', true)" style="padding:2px 8px; font-size:0.72rem;" title="Refresh available models from provider">🔄 Refresh Models</button>
+                            </div>
+                            <select id="strong-model-select" aria-label="Available Strong Models" onchange="if(this.value) document.getElementById('strong-model').value=this.value;" style="width:100%; margin-bottom:6px; display:none;"></select>
+                            <input type="text" id="strong-model" value="gpt-4o" placeholder="Model alias (or click Refresh Models)">
                             <div class="preset-chips-row">
                                 <span class="preset-chip" onclick="setPresetModel('strong', 'gpt-4o', 0.2, 2048)">gpt-4o</span>
                                 <span class="preset-chip" onclick="setPresetModel('strong', 'claude-3-5-sonnet-20241022', 0.2, 2048)">claude-3.5</span>
@@ -2536,6 +2544,50 @@
             }
         }
 
+        // Discover & Refresh Available Models from Provider API
+        async function refreshAgentModels(agent, forceRefresh = false) {
+            const provider = document.getElementById(`${agent}-provider`).value;
+            const api_key = document.getElementById(`${agent}-key`).value.trim();
+            const base_url = document.getElementById(`${agent}-base-url`).value.trim() || null;
+            const selectEl = document.getElementById(`${agent}-model-select`);
+            const modelInput = document.getElementById(`${agent}-model`);
+            const statusDiv = document.getElementById(`${agent}-probe-status`);
+
+            if (statusDiv) statusDiv.innerHTML = '<span style="color:#60a5fa;">Fetching available models...</span>';
+            try {
+                const res = await fetch('/api/agents/models/discover', {
+                    method: 'POST',
+                    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify({
+                        provider,
+                        api_key: api_key || null,
+                        base_url,
+                        agent_type: agent,
+                        force_refresh: forceRefresh
+                    })
+                });
+                const data = await res.json();
+                if (!res.ok) {
+                    throw new Error(data.detail || `HTTP ${res.status}`);
+                }
+                const models = data.models || [];
+                if (selectEl && models.length > 0) {
+                    selectEl.innerHTML = models.map(m => `<option value="${m.id}">${m.id}${m.display_name && m.display_name !== m.id ? ' — ' + m.display_name : ''}</option>`).join('');
+                    selectEl.style.display = 'block';
+                    const currentVal = modelInput.value.trim();
+                    const ids = models.map(m => m.id);
+                    const chosen = ids.includes(currentVal) ? currentVal : (data.preferred_model || ids[0]);
+                    selectEl.value = chosen;
+                    modelInput.value = chosen;
+                }
+                if (statusDiv) {
+                    statusDiv.innerHTML = `<span style="color:var(--accent-weak)">✔ Found ${models.length} compatible model(s) (${data.api_version}${data.cached ? ', cached' : ''}).</span>`;
+                }
+            } catch (e) {
+                if (statusDiv) statusDiv.innerHTML = `<span style="color:var(--danger)">✖ Model discovery failed: ${e.message}</span>`;
+            }
+        }
+
         // Test Agent Connection Probe
         async function testAgentProbe(agent) {
             const provider = document.getElementById(`${agent}-provider`).value;
@@ -2566,6 +2618,9 @@
                 if (res.ok) {
                     const data = await res.json();
                     if (data.success) {
+                        if (data.model_id) {
+                            document.getElementById(`${agent}-model`).value = data.model_id;
+                        }
                         statusDiv.innerHTML = `<span style="color:var(--accent-weak)">✔ Connected in ${data.latency_ms}ms! Real probe response received.</span>`;
                     } else {
                         statusDiv.innerHTML = `<span style="color:var(--danger)">✖ Connection failed: ${data.error || 'Unknown error'}</span>`;

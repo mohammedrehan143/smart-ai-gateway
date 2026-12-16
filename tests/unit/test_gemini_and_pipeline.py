@@ -276,3 +276,118 @@ async def test_google_streaming_and_partial_output_on_interruption():
     combined = "".join(chunks)
     assert "Hello Gemini" in combined
     assert "partial output preserved" in combined
+
+
+@pytest.mark.asyncio
+async def test_gemini_list_models_discovery_caching_and_recovery():
+    from agents.provider_manager import (
+        GEMINI_API_VERSION,
+        normalize_gemini_base_url,
+        select_preferred_gemini_model,
+    )
+    from app.core.errors import InvalidRequestError
+
+    # 1. API version normalization (never v1main)
+    assert normalize_gemini_base_url("https://generativelanguage.googleapis.com/v1main", "native") == (
+        f"https://generativelanguage.googleapis.com/{GEMINI_API_VERSION}"
+    )
+    assert normalize_gemini_base_url("https://generativelanguage.googleapis.com/v1main/openai", "openai") == (
+        f"https://generativelanguage.googleapis.com/{GEMINI_API_VERSION}/openai"
+    )
+
+    # 2. gemini-3.8-flash is preferred ONLY when confirmed in ListModels
+    assert select_preferred_gemini_model(["gemini-2.5-flash", "gemini-3.8-flash"], "weak") == "gemini-3.8-flash"
+    assert select_preferred_gemini_model(["gemini-2.5-flash", "gemini-2.0-flash"], "weak") == "gemini-2.5-flash"
+
+    list_calls = {"count": 0}
+    chat_models_tried = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        # Never expose API key in URL query string
+        assert "AIzaSySecretKey" not in str(request.url)
+
+        if request.url.path.endswith("/v1beta/models"):
+            assert request.headers.get("x-goog-api-key") == "AIzaSySecretKey"
+            list_calls["count"] += 1
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {
+                            "name": "models/embedding-001",
+                            "displayName": "Embedding 001",
+                            "supportedGenerationMethods": ["embedContent"],
+                        },
+                        {
+                            "name": "models/gemini-2.5-flash",
+                            "displayName": "Gemini 2.5 Flash",
+                            "supportedGenerationMethods": ["generateContent"],
+                        },
+                        {
+                            "name": "models/gemini-2.5-pro",
+                            "displayName": "Gemini 2.5 Pro",
+                            "supportedGenerationMethods": ["generateContent"],
+                        },
+                    ]
+                },
+            )
+
+        payload = json.loads(request.content.decode("utf-8"))
+        chat_models_tried.append(payload["model"])
+        if payload["model"] == "gemini-3.1-flash":
+            return httpx.Response(
+                404,
+                json={"error": {"message": "models/gemini-3.1-flash is not found for API version v1main"}},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "pong"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+            },
+        )
+
+    pm = ProviderManager()
+    pm._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        # Discovery filters out embedContent-only models and caches result
+        d1 = await pm.discover_models("google", "AIzaSySecretKey", agent_type="weak")
+        assert d1["api_version"] == "v1beta"
+        assert d1["model_ids"] == ["gemini-2.5-flash", "gemini-2.5-pro"]
+        assert d1["preferred_model"] == "gemini-2.5-flash"
+        assert d1["cached"] is False
+
+        d2 = await pm.discover_models("google", "AIzaSySecretKey", agent_type="weak")
+        assert d2["cached"] is True
+        assert list_calls["count"] == 1
+
+        # test_connection recovers from 404 on stale gemini-3.1-flash by refreshing ListModels
+        probe = await pm.test_connection(
+            provider="google",
+            api_key="AIzaSySecretKey",
+            model_id="gemini-3.1-flash",
+            agent_type="weak",
+        )
+        assert probe["success"] is True
+        assert probe["model_id"] == "gemini-2.5-flash"
+        assert chat_models_tried == ["gemini-3.1-flash", "gemini-2.5-flash"]
+        assert list_calls["count"] == 2
+    finally:
+        await pm.aclose()
+
+    # 3. Empty generateContent models raises meaningful error
+    async def empty_models_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"models": [{"name": "models/embedding-001", "supportedGenerationMethods": ["embedContent"]}]},
+        )
+
+    pm_empty = ProviderManager()
+    pm_empty._client = httpx.AsyncClient(transport=httpx.MockTransport(empty_models_handler))
+    try:
+        with pytest.raises(InvalidRequestError, match="No Gemini models supporting generateContent"):
+            await pm_empty.discover_models("google", "AIzaSySecretKey")
+    finally:
+        await pm_empty.aclose()

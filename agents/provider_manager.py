@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import time
 from dataclasses import dataclass, field
@@ -25,14 +26,63 @@ from app.domain.retry import calculate_backoff, is_retryable_error
 
 logger = get_logger("agents.provider_manager")
 
+GEMINI_API_VERSION = "v1beta"
+GEMINI_NATIVE_BASE_URL = f"https://generativelanguage.googleapis.com/{GEMINI_API_VERSION}"
+MODEL_DISCOVERY_CACHE_TTL_SECONDS = 300.0
+
 PROVIDER_DEFAULT_BASE_URLS = {
     "openai": "https://api.openai.com/v1",
     "groq": "https://api.groq.com/openai/v1",
-    "google": "https://generativelanguage.googleapis.com/v1beta/openai",
-    "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
+    "google": f"{GEMINI_NATIVE_BASE_URL}/openai",
+    "gemini": f"{GEMINI_NATIVE_BASE_URL}/openai",
     "anthropic": "https://api.anthropic.com/v1",
     "openai_compatible": "https://api.openai.com/v1",
 }
+
+
+def normalize_gemini_base_url(base_url: Optional[str], mode: str = "openai") -> str:
+    """Normalizes Google Gemini base URL to supported v1beta API version (never v1main)."""
+    raw = (base_url or "").strip().rstrip("/")
+    if not raw or "generativelanguage.googleapis.com" in raw:
+        # Replace unsupported v1main or bare domain with v1beta
+        native_base = GEMINI_NATIVE_BASE_URL
+        if raw and "generativelanguage.googleapis.com" in raw:
+            prefix = raw.split("/v1", 1)[0].rstrip("/")
+            native_base = f"{prefix}/{GEMINI_API_VERSION}"
+        return f"{native_base}/openai" if mode == "openai" else native_base
+    if mode == "native" and raw.endswith("/openai"):
+        return raw[: -len("/openai")]
+    return raw
+
+
+def select_preferred_gemini_model(available_ids: List[str], agent_type: Optional[str] = None) -> str:
+    """Selects preferred Gemini model strictly from models confirmed available by ListModels."""
+    if not available_ids:
+        raise InvalidRequestError(
+            "No Gemini models supporting generateContent are available for this API key."
+        )
+    available_set = set(available_ids)
+    if agent_type == "strong":
+        preference_order = [
+            "gemini-2.5-pro",
+            "gemini-3.8-flash",
+            "gemini-2.5-flash",
+            "gemini-2.0-flash",
+            "gemini-1.5-pro",
+        ]
+    else:
+        # Use gemini-3.8-flash as preferred default only when confirmed in account's available list
+        preference_order = [
+            "gemini-3.8-flash",
+            "gemini-2.5-flash",
+            "gemini-2.0-flash",
+            "gemini-1.5-flash",
+            "gemini-2.5-pro",
+        ]
+    for candidate in preference_order:
+        if candidate in available_set:
+            return candidate
+    return available_ids[0]
 
 PROVIDER_DEFAULT_MODELS = {
     "openai": {"weak": "gpt-4o-mini", "strong": "gpt-4o"},
@@ -80,6 +130,7 @@ class ProviderManager:
     def __init__(self, default_timeout_s: float = 60.0):
         self.default_timeout_s = default_timeout_s
         self._client: Optional[httpx.AsyncClient] = None
+        self._model_discovery_cache: Dict[tuple, Dict[str, Any]] = {}
 
     @staticmethod
     def _build_httpx_timeout(timeout_s: float) -> httpx.Timeout:
@@ -132,12 +183,152 @@ class ProviderManager:
 
     def resolve_base_url(self, provider: str, custom_base_url: Optional[str] = None) -> str:
         """Determines appropriate API endpoint base URL with SSRF protection."""
+        p = provider.lower().strip()
         if custom_base_url and custom_base_url.strip():
             validated = validate_provider_base_url(custom_base_url.strip())
             if validated:
+                if p in ("google", "gemini"):
+                    return normalize_gemini_base_url(validated, mode="openai")
                 return validated
-        p = provider.lower().strip()
+        if p in ("google", "gemini"):
+            return normalize_gemini_base_url(None, mode="openai")
         return PROVIDER_DEFAULT_BASE_URLS.get(p, "https://api.openai.com/v1").rstrip("/")
+
+    @staticmethod
+    def _discovery_cache_key(provider: str, api_key: str, base_url: str) -> tuple:
+        key_fp = hashlib.sha256((api_key or "").encode("utf-8")).hexdigest()[:16]
+        return (provider.lower().strip(), key_fp, base_url)
+
+    def invalidate_model_cache(self, provider: str, api_key: str, base_url: Optional[str] = None) -> None:
+        resolved = self.resolve_base_url(provider, base_url)
+        self._model_discovery_cache.pop(self._discovery_cache_key(provider, api_key, resolved), None)
+
+    async def discover_models(
+        self,
+        provider: str,
+        api_key: str,
+        base_url: Optional[str] = None,
+        agent_type: Optional[str] = None,
+        force_refresh: bool = False,
+    ) -> Dict[str, Any]:
+        """Discovers live available models for a provider key and caches results with TTL."""
+        p = provider.lower().strip()
+        resolved_openai_base = self.resolve_base_url(p, base_url)
+        cache_key = self._discovery_cache_key(p, api_key, resolved_openai_base)
+
+        if not force_refresh and cache_key in self._model_discovery_cache:
+            entry = self._model_discovery_cache[cache_key]
+            if time.time() - entry["cached_at"] < MODEL_DISCOVERY_CACHE_TTL_SECONDS:
+                preferred = (
+                    select_preferred_gemini_model(entry["model_ids"], agent_type)
+                    if p in ("google", "gemini") and entry["model_ids"]
+                    else (entry["model_ids"][0] if entry["model_ids"] else resolve_provider_model_id(p, None, agent_type))
+                )
+                return {**entry, "preferred_model": preferred, "cached": True}
+
+        if p == "mock":
+            ids = ["mock-cheap", "mock-strong"]
+            return {
+                "provider": p,
+                "api_version": "mock",
+                "models": [{"id": m, "display_name": m, "supported_methods": ["generateContent"]} for m in ids],
+                "model_ids": ids,
+                "preferred_model": resolve_provider_model_id(p, None, agent_type),
+                "cached": False,
+                "cached_at": time.time(),
+            }
+
+        client = self._get_http_client(15.0)
+        req_timeout = self._build_httpx_timeout(15.0)
+
+        if p in ("google", "gemini"):
+            native_base = normalize_gemini_base_url(base_url, mode="native")
+            models_list: List[Dict[str, Any]] = []
+            page_token: Optional[str] = None
+            for _ in range(5):
+                params = {"pageSize": "100"}
+                if page_token:
+                    params["pageToken"] = page_token
+                try:
+                    resp = await client.get(
+                        f"{native_base}/models",
+                        headers={"x-goog-api-key": api_key},
+                        params=params,
+                        timeout=req_timeout,
+                    )
+                except httpx.TimeoutException as te:
+                    raise RequestTimeoutError(f"ListModels request to {p} timed out") from te
+                except httpx.RequestError as re_err:
+                    raise ProviderServerError(f"Network error listing models for {p}: {re_err}") from re_err
+
+                self._handle_error_response(resp, p)
+                data = resp.json()
+                for item in data.get("models", []):
+                    methods = item.get("supportedGenerationMethods") or []
+                    if "generateContent" not in methods:
+                        continue
+                    raw_name = str(item.get("name") or "")
+                    clean_id = raw_name[len("models/") :] if raw_name.startswith("models/") else raw_name
+                    if clean_id:
+                        models_list.append(
+                            {
+                                "id": clean_id,
+                                "display_name": item.get("displayName") or clean_id,
+                                "supported_methods": methods,
+                            }
+                        )
+                page_token = data.get("nextPageToken")
+                if not page_token:
+                    break
+
+            model_ids = [m["id"] for m in models_list]
+            if not model_ids:
+                raise InvalidRequestError(
+                    f"No Gemini models supporting generateContent are available for this API key (API version: {GEMINI_API_VERSION})."
+                )
+            preferred = select_preferred_gemini_model(model_ids, agent_type)
+            result = {
+                "provider": p,
+                "api_version": GEMINI_API_VERSION,
+                "models": models_list,
+                "model_ids": model_ids,
+                "preferred_model": preferred,
+                "cached": False,
+                "cached_at": time.time(),
+            }
+            self._model_discovery_cache[cache_key] = result
+            return result
+
+        # OpenAI / Groq / OpenAI-compatible /models discovery
+        try:
+            resp = await client.get(
+                f"{resolved_openai_base}/models",
+                headers=self._build_headers(p, api_key),
+                timeout=req_timeout,
+            )
+            self._handle_error_response(resp, p)
+            data = resp.json()
+            models_list = [
+                {"id": str(m.get("id")), "display_name": str(m.get("id")), "supported_methods": ["chat.completions"]}
+                for m in data.get("data", [])
+                if m.get("id")
+            ]
+        except Exception:
+            fallback_id = resolve_provider_model_id(p, None, agent_type)
+            models_list = [{"id": fallback_id, "display_name": fallback_id, "supported_methods": ["chat.completions"]}]
+
+        model_ids = [m["id"] for m in models_list]
+        result = {
+            "provider": p,
+            "api_version": "v1",
+            "models": models_list,
+            "model_ids": model_ids,
+            "preferred_model": model_ids[0] if model_ids else resolve_provider_model_id(p, None, agent_type),
+            "cached": False,
+            "cached_at": time.time(),
+        }
+        self._model_discovery_cache[cache_key] = result
+        return result
 
     def _build_headers(self, provider: str, api_key: str) -> Dict[str, str]:
         p = provider.lower().strip()
@@ -203,14 +394,25 @@ class ProviderManager:
     ) -> Dict[str, Any]:
         """Runs a minimal connectivity and credential verification probe."""
         start = time.time()
+        p = provider.lower().strip()
+        explicit_model = (model_id or "").strip()
         resolved_model = resolve_provider_model_id(provider, model_id, agent_type)
-        if provider.lower().strip() == "mock":
+        if p == "mock":
             return {
                 "success": True,
                 "latency_ms": 1,
                 "message": f"Successfully verified connection to mock ({resolved_model})",
                 "sample_response": "Mock probe ok",
+                "model_id": resolved_model,
             }
+
+        # For Google/Gemini, prefer live ListModels discovery when no explicit model is specified
+        if p in ("google", "gemini") and not explicit_model:
+            try:
+                discovered = await self.discover_models(p, api_key, base_url=base_url, agent_type=agent_type)
+                resolved_model = discovered["preferred_model"]
+            except Exception:
+                pass
 
         test_messages = [{"role": "user", "content": "Ping"}]
         probe_timeout = timeout_seconds or settings.get_provider_timeout(provider)
@@ -231,6 +433,48 @@ class ProviderManager:
                 "latency_ms": elapsed_ms,
                 "message": f"Successfully verified connection to {provider} ({resolved_model})",
                 "sample_response": res.content[:60],
+                "model_id": resolved_model,
+            }
+        except InvalidRequestError as exc:
+            # On model-not-found / unsupported error for Gemini, force-refresh ListModels and retry once
+            if p in ("google", "gemini"):
+                try:
+                    discovered = await self.discover_models(
+                        p, api_key, base_url=base_url, agent_type=agent_type, force_refresh=True
+                    )
+                    fallback_model = discovered["preferred_model"]
+                    if fallback_model != resolved_model:
+                        res = await self.execute(
+                            provider=provider,
+                            api_key=api_key,
+                            model_id=fallback_model,
+                            messages=test_messages,
+                            temperature=0.0,
+                            max_tokens=5,
+                            base_url=base_url,
+                            timeout_seconds=probe_timeout,
+                        )
+                        elapsed_ms = int((time.time() - start) * 1000)
+                        return {
+                            "success": True,
+                            "latency_ms": elapsed_ms,
+                            "message": f"Successfully verified connection to {provider} ({fallback_model})",
+                            "sample_response": res.content[:60],
+                            "model_id": fallback_model,
+                            "available_models": discovered["model_ids"],
+                        }
+                except Exception as disc_exc:
+                    elapsed_ms = int((time.time() - start) * 1000)
+                    return {
+                        "success": False,
+                        "latency_ms": elapsed_ms,
+                        "error": f"{exc} (Discovery note: {disc_exc})",
+                    }
+            elapsed_ms = int((time.time() - start) * 1000)
+            return {
+                "success": False,
+                "latency_ms": elapsed_ms,
+                "error": str(exc),
             }
         except Exception as exc:
             elapsed_ms = int((time.time() - start) * 1000)
@@ -287,6 +531,8 @@ class ProviderManager:
                 last_exception = exc
                 is_retryable = is_retryable_error(exc) or isinstance(exc, (httpx.TimeoutException, httpx.RequestError))
                 if not is_retryable or attempt >= attempts_limit:
+                    if getattr(exc, "status_code", None) == 404 or isinstance(exc, InvalidRequestError):
+                        self.invalidate_model_cache(p, api_key, base_url)
                     default_circuit_registry.record_outcome(model_id, success=False, error=exc)
                     logger.warning(
                         f"[PROVIDER_DIAG] provider={p} model={model_id} start_ts={req_start:.3f} "
