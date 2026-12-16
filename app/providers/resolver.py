@@ -28,10 +28,13 @@ def is_mock_mode_explicitly_enabled() -> bool:
 
 def _is_real_key(key: Optional[str]) -> bool:
     """Checks if a credential string is a real upstream API key rather than dummy test data."""
-    if not key or len(key.strip()) < 8:
+    if not key:
         return False
-    k = key.strip().lower()
-    if any(dummy in k for dummy in ("sample", "mock", "dummy", "fake", "placeholder", "test")):
+    cleaned = key.strip().strip('"').strip("'")
+    if len(cleaned) < 8 or "..." in cleaned or cleaned == "********":
+        return False
+    k = cleaned.lower()
+    if any(dummy in k for dummy in ("sample", "mock", "dummy", "fake", "placeholder", "test", "preserve_existing")):
         return False
     return True
 

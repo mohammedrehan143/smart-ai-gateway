@@ -242,6 +242,7 @@ class ProviderManager:
         req_timeout = self._build_httpx_timeout(15.0)
 
         if p in ("google", "gemini"):
+            cleaned_headers = self._build_headers(p, api_key)
             native_base = normalize_gemini_base_url(base_url, mode="native")
             models_list: List[Dict[str, Any]] = []
             page_token: Optional[str] = None
@@ -252,7 +253,7 @@ class ProviderManager:
                 try:
                     resp = await client.get(
                         f"{native_base}/models",
-                        headers={"x-goog-api-key": api_key},
+                        headers={"x-goog-api-key": cleaned_headers["x-goog-api-key"]},
                         params=params,
                         timeout=req_timeout,
                     )
@@ -332,14 +333,33 @@ class ProviderManager:
 
     def _build_headers(self, provider: str, api_key: str) -> Dict[str, str]:
         p = provider.lower().strip()
+        cleaned_key = (api_key or "").strip().strip('"').strip("'")
+        if cleaned_key.lower().startswith("bearer "):
+            cleaned_key = cleaned_key[7:].strip()
+
+        if p in ("google", "gemini"):
+            if (
+                not cleaned_key
+                or cleaned_key == "PRESERVE_EXISTING"
+                or "..." in cleaned_key
+                or cleaned_key.startswith(("gsk_", "sk-ant-", "sk-proj-", "sk-"))
+            ):
+                raise ProviderAuthError(
+                    "Invalid or missing Google Gemini API key. Please configure a valid Gemini API key (e.g. AIza...) in Agent Settings or GEMINI_API_KEY."
+                )
+            return {
+                "Authorization": f"Bearer {cleaned_key}",
+                "x-goog-api-key": cleaned_key,
+                "Content-Type": "application/json",
+            }
         if p == "anthropic":
             return {
-                "x-api-key": api_key,
+                "x-api-key": cleaned_key,
                 "anthropic-version": "2023-06-01",
                 "Content-Type": "application/json",
             }
         return {
-            "Authorization": f"Bearer {api_key}",
+            "Authorization": f"Bearer {cleaned_key}",
             "Content-Type": "application/json",
         }
 
@@ -363,7 +383,10 @@ class ProviderManager:
         except Exception:
             pass
 
-        if status in (401, 403):
+        if status in (401, 403) or (
+            status == 400
+            and any(tok in err_text.lower() for tok in ("valid api key", "api key not valid", "api_key_invalid"))
+        ):
             raise ProviderAuthError(f"Authentication failed for {provider}: {err_text}")
         elif status == 408:
             raise RequestTimeoutError(f"Request to {provider} timed out (408): {err_text}")

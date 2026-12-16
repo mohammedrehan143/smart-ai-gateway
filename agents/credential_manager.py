@@ -204,10 +204,13 @@ class CredentialManager:
         existing = self._configs.get(key_tuple)
         created_at = existing.created_at if existing else now
 
-        if api_key.strip() == "PRESERVE_EXISTING" and existing:
+        cleaned_key = (api_key or "").strip().strip('"').strip("'")
+        if cleaned_key == "PRESERVE_EXISTING":
+            if not existing:
+                raise ValueError("API Key is required when configuring an agent for the first time.")
             encrypted = existing.encrypted_key
         else:
-            encrypted = encrypt_secret(api_key.strip())
+            encrypted = encrypt_secret(cleaned_key)
 
         config = AgentConfig(
             user_id=user_id,

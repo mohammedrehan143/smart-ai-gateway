@@ -391,3 +391,75 @@ async def test_gemini_list_models_discovery_caching_and_recovery():
             await pm_empty.discover_models("google", "AIzaSySecretKey")
     finally:
         await pm_empty.aclose()
+
+
+@pytest.mark.asyncio
+async def test_gemini_api_key_sanitization_and_auth_error_mapping():
+    from app.providers.resolver import _is_real_key
+
+    assert _is_real_key("PRESERVE_EXISTING") is False
+    assert _is_real_key("AIza...1234") is False
+    assert _is_real_key("AIzaSyRealKeyExample123456") is True
+
+    seen_headers = {}
+
+    async def ok_handler(request: httpx.Request) -> httpx.Response:
+        seen_headers["auth"] = request.headers.get("authorization")
+        seen_headers["goog"] = request.headers.get("x-goog-api-key")
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "hello"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+            },
+        )
+
+    pm = ProviderManager()
+    pm._client = httpx.AsyncClient(transport=httpx.MockTransport(ok_handler))
+    try:
+        # Quoted + Bearer-prefixed key is cleaned before sending to Google
+        res = await pm.execute(
+            provider="google",
+            api_key='  "Bearer AIzaSyRealKeyExample123456"  ',
+            model_id="gemini-2.5-flash",
+            messages=[{"role": "user", "content": "hi"}],
+        )
+        assert res.content == "hello"
+        assert seen_headers["auth"] == "Bearer AIzaSyRealKeyExample123456"
+        assert seen_headers["goog"] == "AIzaSyRealKeyExample123456"
+
+        # Wrong-provider key or PRESERVE_EXISTING fails fast with ProviderAuthError
+        with pytest.raises(ProviderAuthError, match="Invalid or missing Google Gemini API key"):
+            await pm.execute(
+                provider="google",
+                api_key="gsk_wrong_provider_key",
+                model_id="gemini-2.5-flash",
+                messages=[{"role": "user", "content": "hi"}],
+            )
+    finally:
+        await pm.aclose()
+
+    # Google 400 "Please pass a valid API key" maps to ProviderAuthError (not retried)
+    attempts = {"count": 0}
+
+    async def invalid_key_400(request: httpx.Request) -> httpx.Response:
+        attempts["count"] += 1
+        return httpx.Response(
+            400,
+            json={"error": {"code": 400, "message": "Please pass a valid API key", "status": "INVALID_ARGUMENT"}},
+        )
+
+    pm2 = ProviderManager()
+    pm2._client = httpx.AsyncClient(transport=httpx.MockTransport(invalid_key_400))
+    try:
+        with pytest.raises(ProviderAuthError, match="Please pass a valid API key"):
+            await pm2.execute(
+                provider="google",
+                api_key="AIzaSyBadKey",
+                model_id="gemini-2.5-flash",
+                messages=[{"role": "user", "content": "hi"}],
+                max_attempts=3,
+            )
+        assert attempts["count"] == 1
+    finally:
+        await pm2.aclose()
