@@ -4,9 +4,21 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Smart AI Gateway - Intelligent Multi-Agent Orchestration</title>
+    <link rel="manifest" href="/manifest.json">
+    <script src="/static/offline.js"></script>
+    <script src="/static/voice.js"></script>
     <!-- Marked.js for ChatGPT-style Markdown rendering -->
     <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
     <style>
+        .skip-link { position: absolute; left: -9999px; top: 0; background: #6366f1; color: #fff; padding: 8px 14px; z-index: 9999; border-radius: 0 0 8px 0; }
+        .skip-link:focus { left: 8px; top: 8px; }
+        *:focus-visible { outline: 3px solid #6366f1; outline-offset: 2px; }
+        body.a11y-large-text { font-size: 18px; }
+        body.a11y-large-text textarea, body.a11y-large-text input, body.a11y-large-text select, body.a11y-large-text button { font-size: 1rem; }
+        .voice-recording { background: rgba(239, 68, 68, 0.25) !important; border-color: #ef4444 !important; color: #fca5a5 !important; }
+        @media (prefers-reduced-motion: reduce) {
+            *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
+        }
         :root {
             --bg-main: #212121;
             --bg-sidebar: #171717;
@@ -1077,6 +1089,7 @@
     </style>
 </head>
 <body>
+    <a href="#main-chat" class="skip-link">Skip to main content</a>
 
     <!-- -------------------------------------------------------------
          1. ChatGPT-style Sidebar
@@ -1186,7 +1199,19 @@
                     <span id="nav-mode-text" style="font-size: 0.82rem; color: var(--text-secondary);">Auto-Routing</span>
                 </div>
             </div>
-            <div class="nav-right" style="display: flex; gap: 8px; align-items: center;">
+            <div class="nav-right" style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+                <span id="net-status-badge" aria-live="polite" style="font-size: 0.72rem; padding: 3px 9px; border-radius: 12px; background: rgba(16,185,129,0.15); color: #10b981; border: 1px solid rgba(16,185,129,0.4);">● Online</span>
+                <select id="lang-select" aria-label="Select Language" onchange="setLanguage(this.value)" style="font-size: 0.76rem; padding: 4px 8px; border-radius: 16px; background: rgba(255,255,255,0.06); border: 1px solid var(--border-subtle); color: var(--text-primary);">
+                    <option value="en">English (en)</option>
+                    <option value="hi">हिन्दी (hi)</option>
+                    <option value="kn">ಕನ್ನಡ (kn)</option>
+                </select>
+                <button class="btn-icon" onclick="toggleLargeText()" title="Toggle large text" aria-label="Toggle large text" style="font-size: 0.75rem; width: auto; padding: 4px 8px;">A+</button>
+                <button class="btn-icon" id="tts-toggle-btn" onclick="toggleTtsMode()" title="Toggle voice output (Text-to-Speech)" aria-label="Toggle voice output" aria-pressed="false" style="font-size: 0.75rem; width: auto; padding: 4px 8px;">🔇</button>
+                <button class="btn-icon" onclick="openModal('cockpit-modal'); loadCockpit('impact');" title="Impact Dashboard" aria-label="Open Impact Dashboard" style="display: flex; align-items: center; gap: 4px; font-size: 0.75rem; padding: 4px 10px; width: auto; border-radius: 20px; background: rgba(16,185,129,0.15); border: 1px solid #10b981; color: #6ee7b7;">
+                    <span>📊</span><span>Impact</span>
+                </button>
+                <a href="/landing" class="btn-icon" title="Plans &amp; Quick-Start" aria-label="Plans and Quick-Start" style="font-size: 0.75rem; width: auto; padding: 4px 10px; border-radius: 20px; text-decoration: none; color: var(--text-secondary); border: 1px solid var(--border-subtle);">Plans</a>
                 <button class="btn-icon" onclick="openModal('cockpit-modal'); loadCockpit();" title="Engineering Cockpit" style="display: flex; align-items: center; gap: 6px; font-size: 0.8rem; padding: 4px 10px; width: auto; border-radius: 20px; background: rgba(99, 102, 241, 0.15); border: 1px solid #6366f1; color: #a5b4fc;">
                     <span>🛠️</span>
                     <span style="font-size: 0.75rem;">Cockpit</span>
@@ -1201,7 +1226,7 @@
 
         <!-- Scrollable Chat Thread -->
         <div id="chat-scroll-area">
-            <div class="chat-thread" id="chat-thread">
+            <div class="chat-thread" id="chat-thread" role="log" aria-live="polite" aria-label="Conversation messages">
                 <!-- Empty State Hero (Hidden when messages exist) -->
                 <div class="empty-hero" id="empty-hero">
                     <div class="hero-sparkle">✦</div>
@@ -1232,15 +1257,18 @@
 
         <!-- ChatGPT Floating Input Capsule -->
         <div class="chat-input-wrapper">
+            <div id="voice-status-banner" aria-live="polite" style="font-size: 0.75rem; color: #fca5a5; text-align: center; min-height: 18px; margin-bottom: 4px;"></div>
             <div class="input-capsule">
+                <button id="voice-mic-btn" type="button" class="btn-icon" onclick="toggleVoiceInput()" title="Voice prompt input" aria-label="Voice prompt input" aria-pressed="false" style="margin-right: 6px;">🎙️</button>
                 <textarea
                     id="user-prompt"
+                    aria-label="Prompt input"
                     placeholder="Ask anything... (Enter to send, Shift+Enter for new line)"
                     rows="1"
                     oninput="autoResizeTextarea(this)"
                     onkeydown="handleTextareaKeydown(event)"
                 ></textarea>
-                <button id="btn-submit" class="btn-send" onclick="sendChatMessage()" title="Send prompt" disabled>
+                <button id="btn-submit" class="btn-send" onclick="sendChatMessage()" title="Send prompt" aria-label="Send prompt" disabled>
                     <span id="btn-icon-content">↑</span>
                 </button>
             </div>
@@ -1253,7 +1281,7 @@
     <!-- -------------------------------------------------------------
          3. Agent Settings Modal
          ------------------------------------------------------------- -->
-    <div class="modal-overlay" id="agents-modal">
+    <div class="modal-overlay" id="agents-modal" role="dialog" aria-modal="true" aria-label="Agent API Configuration">
         <div class="modal-card">
             <div class="modal-header">
                 <div>
@@ -1460,7 +1488,7 @@
     <!-- -------------------------------------------------------------
          Engineering Cockpit Modal
          ------------------------------------------------------------- -->
-    <div class="modal-overlay" id="cockpit-modal">
+    <div class="modal-overlay" id="cockpit-modal" role="dialog" aria-modal="true" aria-label="Autonomous Engineering Cockpit">
         <div class="modal-card" style="max-width: 960px; height: 88vh; display: flex; flex-direction: column;">
             <div class="modal-header" style="border-bottom: 1px solid var(--border-subtle); padding-bottom: 10px;">
                 <div>
@@ -1484,6 +1512,9 @@
                 <button class="btn-modal" id="tab-btn-db" onclick="switchCockpitTab('db')" style="padding: 6px 12px; font-size: 0.8rem;">🗄️ Database</button>
                 <button class="btn-modal" id="tab-btn-git" onclick="switchCockpitTab('git')" style="padding: 6px 12px; font-size: 0.8rem;">🌿 Git Control</button>
                 <button class="btn-modal" id="tab-btn-workflow" onclick="switchCockpitTab('workflow')" style="padding: 6px 12px; font-size: 0.8rem;">🔀 Workflow Builder</button>
+                <button class="btn-modal" id="tab-btn-impact" onclick="switchCockpitTab('impact')" style="padding: 6px 12px; font-size: 0.8rem;">📊 Impact</button>
+                <button class="btn-modal" id="tab-btn-offline" onclick="switchCockpitTab('offline')" style="padding: 6px 12px; font-size: 0.8rem;">💾 Offline Queue</button>
+                <button class="btn-modal" id="tab-btn-feedback" onclick="switchCockpitTab('feedback')" style="padding: 6px 12px; font-size: 0.8rem;">📝 Feedback</button>
             </div>
 
             <!-- Tab 1: Live Terminal -->
@@ -1604,6 +1635,83 @@
                     </div>
                 </div>
             </div>
+
+            <!-- Tab 8: Impact Dashboard -->
+            <div id="cockpit-tab-impact" class="cockpit-tab-content" style="flex: 1; display: none; overflow-y: auto; padding: 14px 16px;">
+                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; flex-wrap:wrap; gap:8px;">
+                    <h4 style="margin:0;">📊 Measurable Impact Dashboard</h4>
+                    <div style="display:flex; gap:8px; align-items:center;">
+                        <select id="impact-time-filter" aria-label="Impact time filter" onchange="loadImpactDashboard()" style="padding:5px 10px; background:#181818; border:1px solid var(--border-medium); color:#fff; border-radius:6px;">
+                            <option value="">All Time</option>
+                            <option value="24">Last 24 Hours</option>
+                            <option value="168">Last 7 Days</option>
+                        </select>
+                        <button class="btn-modal primary" onclick="loadImpactDashboard()" style="padding:5px 12px;">Refresh</button>
+                    </div>
+                </div>
+                <div id="impact-dashboard-body" style="font-size:0.84rem; color:var(--text-secondary);">Loading real metrics...</div>
+            </div>
+
+            <!-- Tab 9: Offline Drafts & Sync Queue -->
+            <div id="cockpit-tab-offline" class="cockpit-tab-content" style="flex: 1; display: none; overflow-y: auto; padding: 14px 16px;">
+                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; flex-wrap:wrap; gap:8px;">
+                    <h4 style="margin:0;">💾 Offline Drafts &amp; Synchronization Queue</h4>
+                    <div style="display:flex; gap:8px;">
+                        <button class="btn-modal" onclick="saveCurrentWorkflowAsDraft()" style="padding:6px 12px;">+ Save Current Workflow Draft</button>
+                        <button class="btn-modal primary" onclick="syncOfflineNow()" style="padding:6px 12px;">🔄 Sync / Retry Now</button>
+                    </div>
+                </div>
+                <div style="display:grid; grid-template-columns: 1fr 1fr; gap:12px; margin-bottom:14px;">
+                    <div style="background:#181818; border:1px solid var(--border-subtle); border-radius:8px; padding:10px;">
+                        <div style="font-weight:600; margin-bottom:6px;">Quick Offline Draft</div>
+                        <input id="off-draft-title" type="text" placeholder="Draft title..." style="width:100%; margin-bottom:6px; padding:6px 8px; background:#111; border:1px solid var(--border-medium); color:#fff; border-radius:6px;" />
+                        <textarea id="off-draft-obj" rows="2" placeholder="Workflow objective..." style="width:100%; margin-bottom:6px; padding:6px 8px; background:#111; border:1px solid var(--border-medium); color:#fff; border-radius:6px;"></textarea>
+                        <div style="display:flex; gap:6px;">
+                            <button class="btn-modal" onclick="createOfflineDraftFromForm(false)" style="padding:5px 10px; font-size:0.78rem;">Save Draft</button>
+                            <button class="btn-modal primary" onclick="createOfflineDraftFromForm(true)" style="padding:5px 10px; font-size:0.78rem;">Queue Execution</button>
+                        </div>
+                    </div>
+                    <div style="background:#181818; border:1px solid var(--border-subtle); border-radius:8px; padding:10px;">
+                        <div style="font-weight:600; margin-bottom:6px;">Sync Status</div>
+                        <div id="offline-sync-summary" style="font-size:0.8rem; color:var(--text-secondary);">IndexedDB ready. No credentials are stored locally.</div>
+                    </div>
+                </div>
+                <h5 style="margin:8px 0 6px;">Saved Workflow Drafts</h5>
+                <div id="offline-drafts-list" style="display:flex; flex-direction:column; gap:8px; margin-bottom:14px;"></div>
+                <h5 style="margin:8px 0 6px;">Request Queue</h5>
+                <div id="offline-queue-list" style="display:flex; flex-direction:column; gap:8px;"></div>
+            </div>
+
+            <!-- Tab 10: Real-User Validation Feedback -->
+            <div id="cockpit-tab-feedback" class="cockpit-tab-content" style="flex: 1; display: none; overflow-y: auto; padding: 14px 16px;">
+                <h4 style="margin:0 0 10px;">📝 Real-User Validation &amp; Feedback</h4>
+                <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap:8px; margin-bottom:10px;">
+                    <input id="fb-participant" type="text" placeholder="Participant ID (e.g. P-001)" style="padding:7px; background:#181818; border:1px solid var(--border-medium); color:#fff; border-radius:6px;" />
+                    <select id="fb-category" aria-label="User category" style="padding:7px; background:#181818; border:1px solid var(--border-medium); color:#fff; border-radius:6px;">
+                        <option value="developer">Individual Developer</option>
+                        <option value="student">AI/ML Student</option>
+                        <option value="hackathon">Hackathon Participant</option>
+                        <option value="startup">AI Startup / Team</option>
+                    </select>
+                    <input id="fb-task" type="text" placeholder="Task attempted (e.g. Hindi prompt)" style="padding:7px; background:#181818; border:1px solid var(--border-medium); color:#fff; border-radius:6px;" />
+                    <select id="fb-rating" aria-label="Satisfaction rating" style="padding:7px; background:#181818; border:1px solid var(--border-medium); color:#fff; border-radius:6px;">
+                        <option value="5">5 - Excellent</option>
+                        <option value="4">4 - Good</option>
+                        <option value="3">3 - Neutral</option>
+                        <option value="2">2 - Fair</option>
+                        <option value="1">1 - Poor</option>
+                    </select>
+                    <input id="fb-time" type="number" min="0" step="1" placeholder="Time taken (sec)" style="padding:7px; background:#181818; border:1px solid var(--border-medium); color:#fff; border-radius:6px;" />
+                    <label style="display:flex; align-items:center; gap:6px; font-size:0.82rem;"><input id="fb-completed" type="checkbox" checked /> Task Completed</label>
+                </div>
+                <textarea id="fb-problems" rows="2" placeholder="Problems encountered..." style="width:100%; margin-bottom:8px; padding:7px; background:#181818; border:1px solid var(--border-medium); color:#fff; border-radius:6px;"></textarea>
+                <textarea id="fb-text" rows="2" placeholder="User feedback &amp; suggested improvement..." style="width:100%; margin-bottom:8px; padding:7px; background:#181818; border:1px solid var(--border-medium); color:#fff; border-radius:6px;"></textarea>
+                <div style="display:flex; gap:8px; align-items:center; margin-bottom:14px;">
+                    <button class="btn-modal primary" onclick="submitUserFeedback()" style="padding:7px 14px;">Submit Feedback</button>
+                    <span id="fb-submit-status" style="font-size:0.8rem;"></span>
+                </div>
+                <div id="fb-history-list" style="display:flex; flex-direction:column; gap:8px;"></div>
+            </div>
         </div>
     </div>
 
@@ -1613,6 +1721,7 @@
     <script>
         // State
         let currentMode = 'auto';
+        let currentLanguage = localStorage.getItem('smartai_language') || 'en';
         let conversationMessages = [];
         let isStreaming = false;
         let abortController = null;
@@ -1906,6 +2015,7 @@
                     body: JSON.stringify({
                         prompt: text,
                         mode: currentMode,
+                        language: currentLanguage,
                         conversation_history: conversationMessages.slice(-6)
                     }),
                     signal: abortController.signal
@@ -2542,10 +2652,13 @@
             else if (tabName === 'agents') loadCockpitAgents();
             else if (tabName === 'git') loadCockpitGit();
             else if (tabName === 'workflow') wfRenderCanvas();
+            else if (tabName === 'impact') loadImpactDashboard();
+            else if (tabName === 'offline') renderOfflineQueue();
+            else if (tabName === 'feedback') loadUserFeedback();
         }
 
-        async function loadCockpit() {
-            switchCockpitTab('terminal');
+        async function loadCockpit(initialTab = 'terminal') {
+            switchCockpitTab(initialTab);
             try {
                 const res = await fetch('/api/cockpit/status', { headers: getAuthHeaders() });
                 if (res.ok) {
@@ -2941,6 +3054,223 @@
         // Initialize status and auth on page load
         updateAuthBadge();
         loadAgentStatus();
+
+        // Multilingual, Accessibility, Voice, Offline-First & Impact Helpers
+        (function initPlatformUpgrades() {
+            const langSel = document.getElementById('lang-select');
+            if (langSel) langSel.value = currentLanguage;
+            if ('serviceWorker' in navigator) {
+                navigator.serviceWorker.register('/sw.js').catch(() => {});
+            }
+            updateNetworkBadge();
+            window.addEventListener('online', () => { updateNetworkBadge(); syncOfflineNow(); });
+            window.addEventListener('offline', updateNetworkBadge);
+            document.addEventListener('keydown', (e) => {
+                if (e.key === 'Escape') {
+                    document.querySelectorAll('.modal-overlay.open').forEach(m => m.classList.remove('open'));
+                }
+            });
+        })();
+
+        function setLanguage(lang) {
+            currentLanguage = lang || 'en';
+            localStorage.setItem('smartai_language', currentLanguage);
+        }
+
+        function toggleLargeText() {
+            document.body.classList.toggle('a11y-large-text');
+        }
+
+        function toggleTtsMode() {
+            if (!window.SmartAIVoice) return;
+            const enabled = window.SmartAIVoice.toggleTts();
+            const btn = document.getElementById('tts-toggle-btn');
+            if (btn) {
+                btn.textContent = enabled ? '🔊' : '🔇';
+                btn.setAttribute('aria-pressed', String(enabled));
+            }
+        }
+
+        function toggleVoiceInput() {
+            const banner = document.getElementById('voice-status-banner');
+            const btn = document.getElementById('voice-mic-btn');
+            if (!window.SmartAIVoice) {
+                if (banner) banner.textContent = 'Voice module unavailable. Please type your prompt.';
+                return;
+            }
+            window.SmartAIVoice.startListening({
+                langCode: currentLanguage,
+                onStateChange: (rec) => {
+                    if (btn) {
+                        btn.classList.toggle('voice-recording', rec);
+                        btn.setAttribute('aria-pressed', String(rec));
+                    }
+                    if (banner) banner.textContent = rec ? '● Listening... Speak now (click mic to stop)' : '';
+                },
+                onResult: (transcript) => {
+                    const input = document.getElementById('user-prompt');
+                    if (input) {
+                        input.value = transcript;
+                        autoResizeTextarea(input);
+                    }
+                },
+                onError: (msg) => {
+                    if (banner) banner.textContent = msg;
+                }
+            });
+        }
+
+        function updateNetworkBadge() {
+            const badge = document.getElementById('net-status-badge');
+            if (!badge) return;
+            const online = navigator.onLine;
+            badge.textContent = online ? '● Online' : '● Offline (Queue Mode)';
+            badge.style.color = online ? '#10b981' : '#f59e0b';
+            badge.style.borderColor = online ? 'rgba(16,185,129,0.4)' : 'rgba(245,158,11,0.5)';
+        }
+
+        async function loadImpactDashboard() {
+            const el = document.getElementById('impact-dashboard-body');
+            if (!el) return;
+            const hours = document.getElementById('impact-time-filter')?.value || '';
+            const qs = hours ? `?since_hours=${encodeURIComponent(hours)}` : '';
+            try {
+                const res = await fetch(`/api/v1/impact/metrics${qs}`, { headers: getAuthHeaders() });
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                const m = await res.json();
+                const spend = m.estimated_expenditure_usd === null ? 'N/A (no priced records)' : `$${m.estimated_expenditure_usd.toFixed(6)}`;
+                const savings = m.estimated_savings_usd === null ? 'N/A' : `$${m.estimated_savings_usd.toFixed(6)} (${m.savings_pct ?? 0}%)`;
+                const rating = m.avg_satisfaction_rating === null ? 'No ratings yet' : `${m.avg_satisfaction_rating} / 5 (${m.feedback_count})`;
+                const distHtml = Object.entries(m.provider_distribution || {}).map(([p, c]) =>
+                    `<div style="display:flex; justify-content:space-between; padding:4px 0;"><span>${p}</span><strong>${c} reqs</strong></div>`
+                ).join('') || '<div style="color:var(--text-muted);">No provider telemetry recorded yet.</div>';
+
+                el.innerHTML = `
+                    <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap:10px; margin-bottom:14px;">
+                        <div style="background:#181818; padding:12px; border-radius:8px; border:1px solid var(--border-subtle);"><div style="font-size:0.75rem; color:var(--text-muted);">Total Requests</div><strong style="font-size:1.3rem;">${m.total_requests}</strong><div style="font-size:0.72rem; color:#10b981;">✔ ${m.successful_requests} • ✖ ${m.failed_requests}</div></div>
+                        <div style="background:#181818; padding:12px; border-radius:8px; border:1px solid var(--border-subtle);"><div style="font-size:0.75rem; color:var(--text-muted);">Workflows Executed</div><strong style="font-size:1.3rem;">${m.total_workflows}</strong><div style="font-size:0.72rem;">Completion: ${(m.workflow_completion_rate * 100).toFixed(1)}%</div></div>
+                        <div style="background:#181818; padding:12px; border-radius:8px; border:1px solid var(--border-subtle);"><div style="font-size:0.75rem; color:var(--text-muted);">Avg Latency</div><strong style="font-size:1.3rem;">${m.avg_latency_ms} ms</strong><div style="font-size:0.72rem;">Tokens: ${m.total_tokens.toLocaleString()}</div></div>
+                        <div style="background:#181818; padding:12px; border-radius:8px; border:1px solid var(--border-subtle);"><div style="font-size:0.75rem; color:var(--text-muted);">Estimated Spend</div><strong style="font-size:1.05rem;">${spend}</strong><div style="font-size:0.72rem; color:#10b981;">Savings (est.): ${savings}</div></div>
+                        <div style="background:#181818; padding:12px; border-radius:8px; border:1px solid var(--border-subtle);"><div style="font-size:0.75rem; color:var(--text-muted);">Cache &amp; Fallback</div><strong style="font-size:1.1rem;">${(m.cache_hit_rate * 100).toFixed(1)}% cache</strong><div style="font-size:0.72rem;">Fallbacks: ${m.fallback_count} • Offline synced: ${m.offline_requests_synced}</div></div>
+                        <div style="background:#181818; padding:12px; border-radius:8px; border:1px solid var(--border-subtle);"><div style="font-size:0.75rem; color:var(--text-muted);">User Satisfaction</div><strong style="font-size:1.1rem;">${rating}</strong></div>
+                    </div>
+                    <div style="background:#181818; padding:12px; border-radius:8px; border:1px solid var(--border-subtle); margin-bottom:10px;">
+                        <strong>Provider Distribution</strong>${distHtml}
+                    </div>
+                    <div style="font-size:0.76rem; color:var(--text-muted);">${m.baseline_methodology}</div>
+                `;
+            } catch (e) {
+                el.innerHTML = `<div style="color:#fca5a5;">Unable to load impact metrics: ${e.message}</div>`;
+            }
+        }
+
+        async function saveCurrentWorkflowAsDraft() {
+            if (!window.SmartAIOffline) return;
+            const payload = typeof wfBuildPayload === 'function' ? wfBuildPayload() : { objective: 'Draft', tasks: [] };
+            await window.SmartAIOffline.saveDraft({ title: payload.objective.slice(0, 40), objective: payload.objective, tasks: payload.tasks, language: currentLanguage });
+            renderOfflineQueue();
+        }
+
+        async function createOfflineDraftFromForm(enqueue) {
+            if (!window.SmartAIOffline) return;
+            const title = document.getElementById('off-draft-title').value.trim() || 'Offline Workflow';
+            const objective = document.getElementById('off-draft-obj').value.trim();
+            if (!objective) return;
+            const draft = await window.SmartAIOffline.saveDraft({ title, objective, language: currentLanguage });
+            if (enqueue) {
+                await window.SmartAIOffline.enqueueRequest('/api/v1/orchestration/execute', {
+                    objective, user_preference: 'strong', language: currentLanguage, metadata: { offline_sync: true }
+                }, 'orchestration_execute', draft.id);
+            }
+            document.getElementById('off-draft-title').value = '';
+            document.getElementById('off-draft-obj').value = '';
+            renderOfflineQueue();
+            if (enqueue && navigator.onLine) syncOfflineNow();
+        }
+
+        async function syncOfflineNow() {
+            if (!window.SmartAIOffline) return;
+            const summary = document.getElementById('offline-sync-summary');
+            if (!navigator.onLine) {
+                if (summary) summary.textContent = 'Offline: requests remain queued and will sync automatically when online.';
+                return;
+            }
+            const res = await window.SmartAIOffline.syncQueue(async (item) => {
+                const resp = await fetch(item.endpoint, {
+                    method: 'POST',
+                    headers: getAuthHeaders({ 'Content-Type': 'application/json', 'Idempotency-Key': item.idempotency_key, 'X-Offline-Sync': 'true' }),
+                    body: JSON.stringify({ ...item.payload, metadata: { ...(item.payload.metadata || {}), idempotency_key: item.idempotency_key, offline_sync: true } })
+                });
+                if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+                return resp.json();
+            }, true);
+            if (summary) summary.textContent = `Synced: ${res.synced} • Failed: ${res.failed} • Skipped: ${res.skipped}`;
+            renderOfflineQueue();
+        }
+
+        async function renderOfflineQueue() {
+            if (!window.SmartAIOffline) return;
+            const drafts = await window.SmartAIOffline.listDrafts();
+            const queue = await window.SmartAIOffline.listQueue();
+            const dEl = document.getElementById('offline-drafts-list');
+            const qEl = document.getElementById('offline-queue-list');
+            if (dEl) dEl.innerHTML = drafts.length ? drafts.map(d =>
+                `<div style="background:#181818; padding:8px 10px; border-radius:6px; border:1px solid var(--border-subtle); display:flex; justify-content:space-between; align-items:center;">
+                    <div><strong>${d.title}</strong> <span style="font-size:0.72rem; color:#93c5fd;">[${d.sync_state}]</span><div style="font-size:0.75rem; color:var(--text-muted);">${d.objective}</div></div>
+                    ${d.conflict ? `<div><button class="btn-modal" onclick="SmartAIOffline.resolveConflict('${d.id}','keep_local').then(renderOfflineQueue)">Keep Local</button></div>` : ''}
+                </div>`
+            ).join('') : '<div style="font-size:0.8rem; color:var(--text-muted);">No saved drafts yet.</div>';
+            if (qEl) qEl.innerHTML = queue.length ? queue.map(q =>
+                `<div style="background:#181818; padding:8px 10px; border-radius:6px; border:1px solid var(--border-subtle); font-size:0.78rem;">
+                    <strong>${q.request_type}</strong> • State: <span style="color:#6ee7b7;">${q.state}</span> • Attempts: ${q.attempts} ${q.error ? `<span style="color:#fca5a5;">(${q.error})</span>` : ''}
+                </div>`
+            ).join('') : '<div style="font-size:0.8rem; color:var(--text-muted);">Queue is empty.</div>';
+        }
+
+        async function submitUserFeedback() {
+            const statusEl = document.getElementById('fb-submit-status');
+            const payload = {
+                participant_id: document.getElementById('fb-participant').value.trim(),
+                user_category: document.getElementById('fb-category').value,
+                task_attempted: document.getElementById('fb-task').value.trim(),
+                completed: document.getElementById('fb-completed').checked,
+                time_taken_sec: parseFloat(document.getElementById('fb-time').value) || null,
+                problems_encountered: document.getElementById('fb-problems').value.trim(),
+                feedback_text: document.getElementById('fb-text').value.trim(),
+                rating: parseInt(document.getElementById('fb-rating').value, 10)
+            };
+            if (!payload.participant_id || !payload.task_attempted) {
+                if (statusEl) statusEl.textContent = 'Participant ID and Task Attempted are required.';
+                return;
+            }
+            try {
+                const res = await fetch('/api/v1/feedback', {
+                    method: 'POST',
+                    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify(payload)
+                });
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                if (statusEl) statusEl.textContent = '✔ Feedback recorded.';
+                loadUserFeedback();
+            } catch (e) {
+                if (statusEl) statusEl.textContent = `✖ Error: ${e.message}`;
+            }
+        }
+
+        async function loadUserFeedback() {
+            const listEl = document.getElementById('fb-history-list');
+            if (!listEl) return;
+            try {
+                const res = await fetch('/api/v1/feedback', { headers: getAuthHeaders() });
+                if (!res.ok) return;
+                const data = await res.json();
+                listEl.innerHTML = (data.items || []).length ? data.items.map(f =>
+                    `<div style="background:#181818; padding:8px 10px; border-radius:6px; border:1px solid var(--border-subtle); font-size:0.78rem;">
+                        <strong>${f.participant_id}</strong> (${f.user_category}) • ${f.task_attempted} • Rating: <strong>${f.rating}/5</strong> • ${f.completed ? '✔ Completed' : '✖ Incomplete'}
+                    </div>`
+                ).join('') : '<div style="font-size:0.8rem; color:var(--text-muted);">No participant feedback recorded yet.</div>';
+            } catch (_) {}
+        }
     </script>
 </body>
 </html>

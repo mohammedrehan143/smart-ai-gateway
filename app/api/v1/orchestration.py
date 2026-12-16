@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
-from app.api.deps import AuthenticatedUser, get_authenticated_user, verify_gateway_auth
+from app.api.deps import AuthenticatedUser, get_authenticated_user, get_repository, verify_gateway_auth
+from app.domain.interfaces import TraceRepository
 from app.orchestration.executor import (
     WorkflowAuthorizationError,
     WorkflowNotFoundError,
@@ -46,6 +47,7 @@ class OrchestrationPlanRequest(BaseModel):
     require_approval_for_sensitive: bool = True
     tasks: Optional[List[CustomTaskSpec]] = None
     metadata: Dict[str, Any] = Field(default_factory=dict)
+    language: Optional[str] = Field(None, description="Preferred response language: en, hi, kn")
 
 
 class OrchestrationExecuteRequest(OrchestrationPlanRequest):
@@ -89,13 +91,16 @@ async def plan_workflow(
     """Decomposes an objective (or validates custom tasks) into a structured DAG without executing."""
     try:
         custom_specs = [t.model_dump() for t in payload.tasks] if payload.tasks else None
+        merged_metadata = dict(payload.metadata or {})
+        if payload.language:
+            merged_metadata["language"] = payload.language
         plan = DynamicTaskDecomposer.plan_from_objective(
             objective=payload.objective,
             max_budget_usd=payload.max_budget_usd,
             max_concurrency=payload.max_concurrency,
             require_approval_for_sensitive=payload.require_approval_for_sensitive,
             custom_tasks=custom_specs,
-            metadata=payload.metadata,
+            metadata=merged_metadata,
         )
         return plan.to_dict()
     except Exception as exc:
@@ -106,10 +111,22 @@ async def plan_workflow(
 async def execute_workflow(
     payload: OrchestrationExecuteRequest,
     user: AuthenticatedUser = Depends(get_authenticated_user),
+    idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
+    x_offline_sync: Optional[str] = Header(None, alias="X-Offline-Sync"),
+    repo: TraceRepository = Depends(get_repository),
 ) -> Dict[str, Any]:
     """Plans, validates, persists, and executes a multi-agent DAG workflow."""
     try:
+        idem_key = idempotency_key or (payload.metadata or {}).get("idempotency_key")
+        if idem_key:
+            cached_resp = await repo.get_idempotency_record(str(idem_key), "/api/v1/orchestration/execute")
+            if cached_resp is not None:
+                return cached_resp
+
         custom_specs = [t.model_dump() for t in payload.tasks] if payload.tasks else None
+        merged_metadata = dict(payload.metadata or {})
+        if payload.language:
+            merged_metadata["language"] = payload.language
         wf = await default_workflow_executor.create_and_execute(
             user_id=user.user_id,
             objective=payload.objective,
@@ -118,13 +135,17 @@ async def execute_workflow(
             max_concurrency=payload.max_concurrency,
             require_approval_for_sensitive=payload.require_approval_for_sensitive,
             custom_tasks=custom_specs,
-            metadata=payload.metadata,
+            metadata=merged_metadata,
         )
         tasks = await default_workflow_executor.repo.get_tasks(wf.workflow_id)
         approvals = await default_workflow_executor.repo.get_pending_approvals(wf.workflow_id)
         out = wf.to_dict()
         out["tasks"] = [t.to_dict() for t in tasks]
         out["pending_approvals"] = [a.to_dict() for a in approvals]
+        if idem_key:
+            await repo.save_idempotency_record(str(idem_key), "/api/v1/orchestration/execute", out)
+            if (x_offline_sync or "").lower() == "true" or merged_metadata.get("offline_sync"):
+                await repo.record_offline_sync(str(idem_key), "orchestration_execute", "synced")
         return out
     except Exception as exc:
         raise _map_orch_error(exc)

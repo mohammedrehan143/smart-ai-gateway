@@ -13,6 +13,7 @@ from agents import (
     default_provider_manager,
 )
 from app.api.deps import AuthenticatedUser, get_authenticated_user, verify_gateway_auth
+from app.domain.multilingual import build_multilingual_instruction
 
 router = APIRouter(tags=["Agents & Gateway"])
 
@@ -50,6 +51,18 @@ class GatewayExecuteRequest(BaseModel):
     max_tokens: Optional[int] = Field(None, ge=1)
     conversation_history: Optional[List[Dict[str, str]]] = Field(None, description="Multi-turn conversation context")
     tools: Optional[List[Dict[str, Any]]] = Field(None, description="Optional tools for agent orchestration")
+    language: Optional[str] = Field(None, description="Preferred response language: en, hi, kn")
+
+
+def _inject_language_context(
+    history: Optional[List[Dict[str, str]]],
+    language: Optional[str],
+    prompt: str,
+) -> Optional[List[Dict[str, str]]]:
+    instruction = build_multilingual_instruction(language, prompt)
+    if not instruction:
+        return history
+    return [{"role": "system", "content": instruction}] + list(history or [])
 
 
 class SessionModeRequest(BaseModel):
@@ -228,11 +241,12 @@ async def execute_gateway_prompt(
     req_mode = payload.mode
     if (not req_mode or req_mode in ("auto", "adaptive")) and x_gateway_mode:
         req_mode = x_gateway_mode
+    effective_history = _inject_language_context(payload.conversation_history, payload.language, payload.prompt)
     res = await default_execution_engine.execute_prompt(
         user_id=effective_user,
         prompt=payload.prompt,
         mode=req_mode or "auto",
-        conversation_history=payload.conversation_history,
+        conversation_history=effective_history,
         temperature=payload.temperature,
         max_tokens=payload.max_tokens,
         tools=payload.tools,
@@ -254,11 +268,12 @@ async def stream_gateway_prompt(
     req_mode = payload.mode
     if (not req_mode or req_mode in ("auto", "adaptive")) and x_gateway_mode:
         req_mode = x_gateway_mode
+    effective_history = _inject_language_context(payload.conversation_history, payload.language, payload.prompt)
     generator = default_execution_engine.stream_prompt(
         user_id=effective_user,
         prompt=payload.prompt,
         mode=req_mode or "auto",
-        conversation_history=payload.conversation_history,
+        conversation_history=effective_history,
         temperature=payload.temperature,
         max_tokens=payload.max_tokens,
     )

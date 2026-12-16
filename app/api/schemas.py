@@ -36,6 +36,7 @@ class RoutingSchema(BaseModel):
     user_id: Optional[str] = "default_user"
     project_id: Optional[str] = "default_project"
     max_cost_limit: Optional[float] = None
+    language: Optional[str] = Field(None, description="Preferred response language: en, hi, kn")
 
 
 class ParametersSchema(BaseModel):
@@ -54,6 +55,7 @@ class ChatCompletionRequest(BaseModel):
     mode: Optional[str] = Field(
         None, description="Top-level explicit mode override: auto, fast, balanced, strong, expert"
     )
+    language: Optional[str] = Field(None, description="Preferred response language: en, hi, kn")
 
 
 class ChoiceMessage(BaseModel):

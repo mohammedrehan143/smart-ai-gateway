@@ -11,6 +11,7 @@ from app.core.logging import get_logger
 from app.domain.circuit_breaker import default_circuit_registry
 from app.domain.entities import ChatMessage, GenerationParameters, NormalizedCompletion
 from app.domain.evaluator import ResponseQualityEvaluator
+from app.domain.multilingual import build_multilingual_instruction
 from app.orchestration.agents import (
     OrchestrationAgentRegistry,
     RouterBridge,
@@ -124,7 +125,12 @@ class WorkflowExecutor:
             status=WorkflowStatus.PENDING,
             complexity=plan.complexity,
             plan_json=plan.to_dict(),
-            shared_context={"user_preference": user_preference, "approved_tasks": [], "messages": []},
+            shared_context={
+                "user_preference": user_preference,
+                "approved_tasks": [],
+                "messages": [],
+                **({"language": metadata["language"]} if metadata and metadata.get("language") else {}),
+            },
             max_budget_usd=max_budget_usd,
         )
         await self.repo.save_workflow(wf)
@@ -326,8 +332,14 @@ class WorkflowExecutor:
                 if task.input_data:
                     prompt_content += f"\nInput Data: {task.input_data}"
 
+                system_text = agent.system_instructions or agent.description
+                wf_lang = (wf.shared_context or {}).get("language")
+                lang_instruction = build_multilingual_instruction(wf_lang, wf.objective)
+                if lang_instruction:
+                    system_text = f"{system_text}\n\n{lang_instruction}".strip()
+
                 messages = [
-                    ChatMessage(role="system", content=agent.system_instructions or agent.description),
+                    ChatMessage(role="system", content=system_text),
                     ChatMessage(role="user", content=prompt_content),
                 ]
 

@@ -214,6 +214,38 @@ class SqliteTraceRepository(BaseTraceRepository):
                     FOREIGN KEY(gateway_request_id) REFERENCES gateway_requests(id)
                 );
                 CREATE INDEX IF NOT EXISTS idx_evals_req ON response_evaluations(gateway_request_id);
+
+                CREATE TABLE IF NOT EXISTS user_feedback (
+                    id TEXT PRIMARY KEY,
+                    participant_id TEXT NOT NULL,
+                    user_category TEXT NOT NULL,
+                    task_attempted TEXT NOT NULL,
+                    completed INTEGER NOT NULL,
+                    time_taken_sec REAL,
+                    problems_encountered TEXT,
+                    feedback_text TEXT,
+                    rating INTEGER NOT NULL,
+                    suggested_improvement TEXT,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_feedback_created ON user_feedback(created_at);
+
+                CREATE TABLE IF NOT EXISTS idempotency_records (
+                    idempotency_key TEXT NOT NULL,
+                    endpoint TEXT NOT NULL,
+                    response_json TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY (idempotency_key, endpoint)
+                );
+
+                CREATE TABLE IF NOT EXISTS offline_sync_events (
+                    id TEXT PRIMARY KEY,
+                    idempotency_key TEXT NOT NULL,
+                    request_type TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_offline_sync_created ON offline_sync_events(created_at);
                 """
             )
             await conn.commit()
@@ -676,3 +708,275 @@ class SqliteTraceRepository(BaseTraceRepository):
                     }
                 )
             return decisions
+
+    async def get_idempotency_record(self, idempotency_key: str, endpoint: str) -> Optional[dict]:
+        """Retrieves a previously stored idempotent response if present."""
+        async with self._get_conn() as conn:
+            cursor = await conn.execute(
+                "SELECT response_json FROM idempotency_records WHERE idempotency_key = ? AND endpoint = ?",
+                (idempotency_key, endpoint),
+            )
+            row = await cursor.fetchone()
+            if not row:
+                return None
+            return json.loads(row["response_json"])
+
+    async def save_idempotency_record(self, idempotency_key: str, endpoint: str, response_data: dict) -> None:
+        """Persists an idempotent response to prevent duplicate executions on retries."""
+        async with self._get_conn() as conn:
+            await conn.execute(
+                """
+                INSERT OR REPLACE INTO idempotency_records (idempotency_key, endpoint, response_json, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (idempotency_key, endpoint, json.dumps(response_data), time.time()),
+            )
+            await conn.commit()
+
+    async def record_offline_sync(self, idempotency_key: str, request_type: str, status_val: str = "synced") -> None:
+        """Records an offline-queued request synchronization event."""
+        async with self._get_conn() as conn:
+            await conn.execute(
+                """
+                INSERT INTO offline_sync_events (id, idempotency_key, request_type, status, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (generate_id("sync"), idempotency_key, request_type, status_val, time.time()),
+            )
+            await conn.commit()
+
+    async def save_user_feedback(self, feedback: dict) -> dict:
+        """Persists real-user validation feedback."""
+        fb_id = feedback.get("id") or generate_id("fb")
+        created_at = float(feedback.get("created_at") or time.time())
+        record = {
+            "id": fb_id,
+            "participant_id": str(feedback["participant_id"]),
+            "user_category": str(feedback["user_category"]),
+            "task_attempted": str(feedback["task_attempted"]),
+            "completed": bool(feedback["completed"]),
+            "time_taken_sec": feedback.get("time_taken_sec"),
+            "problems_encountered": feedback.get("problems_encountered") or "",
+            "feedback_text": feedback.get("feedback_text") or "",
+            "rating": int(feedback["rating"]),
+            "suggested_improvement": feedback.get("suggested_improvement") or "",
+            "created_at": created_at,
+        }
+        async with self._get_conn() as conn:
+            await conn.execute(
+                """
+                INSERT INTO user_feedback (
+                    id, participant_id, user_category, task_attempted, completed,
+                    time_taken_sec, problems_encountered, feedback_text, rating,
+                    suggested_improvement, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record["id"],
+                    record["participant_id"],
+                    record["user_category"],
+                    record["task_attempted"],
+                    1 if record["completed"] else 0,
+                    record["time_taken_sec"],
+                    record["problems_encountered"],
+                    record["feedback_text"],
+                    record["rating"],
+                    record["suggested_improvement"],
+                    record["created_at"],
+                ),
+            )
+            await conn.commit()
+        return record
+
+    async def list_user_feedback(self, limit: int = 100) -> list:
+        """Returns recorded real-user validation feedback entries."""
+        async with self._get_conn() as conn:
+            cursor = await conn.execute(
+                """
+                SELECT id, participant_id, user_category, task_attempted, completed,
+                       time_taken_sec, problems_encountered, feedback_text, rating,
+                       suggested_improvement, created_at
+                FROM user_feedback
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            )
+            rows = await cursor.fetchall()
+            return [
+                {
+                    "id": r["id"],
+                    "participant_id": r["participant_id"],
+                    "user_category": r["user_category"],
+                    "task_attempted": r["task_attempted"],
+                    "completed": bool(r["completed"]),
+                    "time_taken_sec": r["time_taken_sec"],
+                    "problems_encountered": r["problems_encountered"],
+                    "feedback_text": r["feedback_text"],
+                    "rating": r["rating"],
+                    "suggested_improvement": r["suggested_improvement"],
+                    "created_at": r["created_at"],
+                }
+                for r in rows
+            ]
+
+    async def get_impact_metrics(self, since_timestamp: Optional[float] = None) -> dict:
+        """Computes all measurable impact metrics from real persisted database records."""
+        from app.core.config import settings
+        from app.core.cost import default_cost_calculator
+
+        where_req = "WHERE created_at >= ?" if since_timestamp else ""
+        params = (since_timestamp,) if since_timestamp else ()
+
+        async with self._get_conn() as conn:
+            cursor = await conn.execute(
+                f"""
+                SELECT
+                    COUNT(*) as total_requests,
+                    SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) as successful_requests,
+                    SUM(CASE WHEN status != 'success' THEN 1 ELSE 0 END) as failed_requests,
+                    AVG(latency_ms) as avg_latency_ms,
+                    SUM(CASE WHEN cache_status = 'hit' THEN 1 ELSE 0 END) as cache_hits,
+                    SUM(CASE WHEN fallback_used = 1 THEN 1 ELSE 0 END) as fallback_count
+                FROM gateway_requests
+                {where_req}
+                """,
+                params,
+            )
+            req_row = await cursor.fetchone()
+            total_requests = req_row["total_requests"] or 0
+            successful_requests = req_row["successful_requests"] or 0
+            failed_requests = req_row["failed_requests"] or 0
+            avg_latency_ms = round(float(req_row["avg_latency_ms"] or 0.0), 2)
+            cache_hits = req_row["cache_hits"] or 0
+            fallback_count = req_row["fallback_count"] or 0
+            cache_hit_rate = round(cache_hits / total_requests, 4) if total_requests > 0 else 0.0
+
+            # Token & cost aggregation (honest handling of missing cost data)
+            where_u = "WHERE r.created_at >= ?" if since_timestamp else ""
+            cursor = await conn.execute(
+                f"""
+                SELECT
+                    COALESCE(SUM(u.input_tokens), 0) as input_tokens,
+                    COALESCE(SUM(u.output_tokens), 0) as output_tokens,
+                    COALESCE(SUM(u.total_tokens), 0) as total_tokens,
+                    SUM(CASE WHEN u.estimated_cost IS NOT NULL THEN u.estimated_cost ELSE 0.0 END) as actual_spend,
+                    SUM(CASE WHEN u.estimated_cost IS NOT NULL THEN u.input_tokens ELSE 0 END) as priced_input_tokens,
+                    SUM(CASE WHEN u.estimated_cost IS NOT NULL THEN u.output_tokens ELSE 0 END) as priced_output_tokens,
+                    SUM(CASE WHEN u.estimated_cost IS NOT NULL THEN 1 ELSE 0 END) as priced_count,
+                    SUM(CASE WHEN u.estimated_cost IS NULL THEN 1 ELSE 0 END) as missing_cost_count
+                FROM gateway_requests r
+                LEFT JOIN usage_records u ON r.id = u.gateway_request_id
+                {where_u}
+                """,
+                params,
+            )
+            u_row = await cursor.fetchone()
+            total_tokens = u_row["total_tokens"] or 0
+            priced_count = u_row["priced_count"] or 0
+            missing_cost_count = u_row["missing_cost_count"] or 0
+            actual_spend = round(float(u_row["actual_spend"] or 0.0), 6) if priced_count > 0 else None
+
+            # Baseline comparison: equivalent always-strong rate card for priced tokens
+            baseline_model = settings.STRONG_MODEL_ALIAS or "mock-strong"
+            baseline_spend = None
+            estimated_savings_usd = None
+            savings_pct = None
+            if priced_count > 0 and (u_row["priced_input_tokens"] or 0) + (u_row["priced_output_tokens"] or 0) > 0:
+                calc = default_cost_calculator.calculate(
+                    baseline_model,
+                    int(u_row["priced_input_tokens"] or 0),
+                    int(u_row["priced_output_tokens"] or 0),
+                )
+                if calc.estimated_cost is not None:
+                    baseline_spend = round(float(calc.estimated_cost), 6)
+                    estimated_savings_usd = round(max(0.0, baseline_spend - (actual_spend or 0.0)), 6)
+                    if baseline_spend > 0:
+                        savings_pct = round((estimated_savings_usd / baseline_spend) * 100.0, 2)
+
+            # Model & provider distribution
+            cursor = await conn.execute(
+                f"""
+                SELECT
+                    COALESCE(final_model_alias, 'unknown') as model_alias,
+                    COALESCE(final_provider, 'unknown') as provider,
+                    COUNT(*) as req_count
+                FROM gateway_requests
+                {where_req}
+                GROUP BY final_model_alias, final_provider
+                """,
+                params,
+            )
+            dist_rows = await cursor.fetchall()
+            model_distribution = {}
+            provider_distribution = {}
+            for d in dist_rows:
+                model_distribution[d["model_alias"]] = model_distribution.get(d["model_alias"], 0) + d["req_count"]
+                provider_distribution[d["provider"]] = provider_distribution.get(d["provider"], 0) + d["req_count"]
+
+            # Orchestration workflows
+            total_workflows = 0
+            completed_workflows = 0
+            try:
+                cursor = await conn.execute(
+                    f"""
+                    SELECT
+                        COUNT(*) as total_wf,
+                        SUM(CASE WHEN status = 'COMPLETED' THEN 1 ELSE 0 END) as completed_wf
+                    FROM orchestration_workflows
+                    {where_req}
+                    """,
+                    params,
+                )
+                wf_row = await cursor.fetchone()
+                total_workflows = wf_row["total_wf"] or 0
+                completed_workflows = wf_row["completed_wf"] or 0
+            except Exception:
+                pass
+            workflow_completion_rate = round(completed_workflows / total_workflows, 4) if total_workflows > 0 else 0.0
+
+            # Offline syncs
+            cursor = await conn.execute(
+                f"SELECT COUNT(*) as c FROM offline_sync_events {where_req}",
+                params,
+            )
+            offline_synced = (await cursor.fetchone())["c"] or 0
+
+            # User satisfaction feedback
+            cursor = await conn.execute(
+                f"SELECT COUNT(*) as c, AVG(rating) as avg_rating FROM user_feedback {where_req}",
+                params,
+            )
+            fb_row = await cursor.fetchone()
+            feedback_count = fb_row["c"] or 0
+            avg_satisfaction = round(float(fb_row["avg_rating"]), 2) if fb_row["avg_rating"] is not None else None
+
+            return {
+                "total_requests": total_requests,
+                "successful_requests": successful_requests,
+                "failed_requests": failed_requests,
+                "total_workflows": total_workflows,
+                "completed_workflows": completed_workflows,
+                "workflow_completion_rate": workflow_completion_rate,
+                "avg_latency_ms": avg_latency_ms,
+                "total_tokens": total_tokens,
+                "estimated_expenditure_usd": actual_spend,
+                "missing_cost_records": missing_cost_count,
+                "baseline_model": baseline_model,
+                "baseline_expenditure_usd": baseline_spend,
+                "estimated_savings_usd": estimated_savings_usd,
+                "savings_pct": savings_pct,
+                "is_savings_estimate": True,
+                "baseline_methodology": (
+                    f"Compares actual recorded spend on priced requests against equivalent token cost "
+                    f"on always-strong baseline '{baseline_model}'. Requests without rate-card pricing are excluded."
+                ),
+                "model_distribution": model_distribution,
+                "provider_distribution": provider_distribution,
+                "cache_hits": cache_hits,
+                "cache_hit_rate": cache_hit_rate,
+                "fallback_count": fallback_count,
+                "offline_requests_synced": offline_synced,
+                "feedback_count": feedback_count,
+                "avg_satisfaction_rating": avg_satisfaction,
+            }

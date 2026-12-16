@@ -22,6 +22,7 @@ from app.api.v1.cockpit import router as cockpit_router
 from app.api.v1.credentials import router as credentials_router
 from app.api.v1.models import router as models_router
 from app.api.v1.orchestration import router as orchestration_router
+from app.api.v1.platform import router as platform_router
 from app.api.v1.routing import router as routing_router
 from app.core.config import settings
 from app.core.errors import GatewayError
@@ -206,9 +207,43 @@ app.include_router(budgets_router)
 app.include_router(agentic_router)
 app.include_router(agents_gateway_router)
 app.include_router(orchestration_router)
+app.include_router(platform_router)
 app.include_router(cockpit_router)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+@app.get("/manifest.json", include_in_schema=False)
+async def serve_manifest():
+    manifest_path = STATIC_DIR / "manifest.json"
+    if manifest_path.exists():
+        return FileResponse(manifest_path, media_type="application/manifest+json")
+    return JSONResponse({"error": "manifest not found"}, status_code=404)
+
+
+@app.get("/sw.js", include_in_schema=False)
+async def serve_service_worker():
+    sw_path = STATIC_DIR / "sw.js"
+    if sw_path.exists():
+        return FileResponse(sw_path, media_type="application/javascript")
+    return JSONResponse({"error": "service worker not found"}, status_code=404)
+
+
+@app.get("/static/{asset_name}", include_in_schema=False)
+async def serve_static_asset(asset_name: str):
+    safe_name = Path(asset_name).name
+    asset_path = STATIC_DIR / safe_name
+    if asset_path.exists() and asset_path.is_file():
+        return FileResponse(asset_path)
+    return JSONResponse({"error": "asset not found"}, status_code=404)
+
+
+@app.get("/landing", include_in_schema=False)
+async def serve_landing_page():
+    landing_path = STATIC_DIR / "landing.html"
+    if landing_path.exists():
+        return FileResponse(landing_path)
+    return JSONResponse({"error": "landing page not found"}, status_code=404)
 
 
 @app.get("/", include_in_schema=False)

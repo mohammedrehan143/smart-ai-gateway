@@ -25,6 +25,7 @@ from app.domain.bandit_router import default_bandit_router
 from app.domain.budget import default_budget_controller
 from app.domain.cache import compute_cache_key, is_cache_eligible
 from app.domain.collaboration import CollaborationExecutionEngine
+from app.domain.multilingual import build_multilingual_instruction
 from app.domain.entities import (
     ChatMessage,
     GatewayRequestRecord,
@@ -91,6 +92,22 @@ class ChatOrchestrator:
             )
             for m in request.messages
         ]
+
+        requested_lang = (
+            getattr(request, "language", None)
+            or request.routing.language
+            or (request.metadata.get("language") if request.metadata else None)
+        )
+        last_user_text = next((m.content or "" for m in reversed(domain_messages) if m.role == "user"), "")
+        lang_instruction = build_multilingual_instruction(requested_lang, last_user_text)
+        if lang_instruction:
+            if domain_messages and domain_messages[0].role == "system":
+                domain_messages[0] = ChatMessage(
+                    role="system",
+                    content=f"{domain_messages[0].content or ''}\n\n{lang_instruction}".strip(),
+                )
+            else:
+                domain_messages.insert(0, ChatMessage(role="system", content=lang_instruction))
         params = GenerationParameters(
             temperature=request.parameters.temperature,
             max_output_tokens=request.parameters.max_output_tokens,

@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Smart AI Gateway — Route, Orchestrate &amp; Optimize AI Workloads</title>
+  <style>
+    :root {
+      --bg: #0f1117;
+      --surface: #171a23;
+      --border: #2b3040;
+      --text: #f3f4f6;
+      --muted: #9ca3af;
+      --accent: #6366f1;
+      --accent-soft: rgba(99, 102, 241, 0.15);
+      --green: #10b981;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg); color: var(--text); line-height: 1.6;
+    }
+    a:focus-visible, button:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+    .container { max-width: 1120px; margin: 0 auto; padding: 24px 20px; }
+    header { display: flex; justify-content: space-between; align-items: center; padding-bottom: 24px; border-bottom: 1px solid var(--border); }
+    .brand { font-weight: 700; font-size: 1.15rem; color: #fff; text-decoration: none; }
+    .nav-links { display: flex; gap: 12px; align-items: center; }
+    .btn {
+      display: inline-block; padding: 10px 18px; border-radius: 8px; font-weight: 600;
+      text-decoration: none; cursor: pointer; border: 1px solid var(--border); color: var(--text); background: var(--surface);
+    }
+    .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .hero { text-align: center; padding: 56px 12px 40px; }
+    .hero h1 { font-size: clamp(1.8rem, 4vw, 2.8rem); margin: 0 0 14px; }
+    .hero p { max-width: 720px; margin: 0 auto 24px; color: var(--muted); font-size: 1.08rem; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; margin: 28px 0; }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 20px; }
+    .card h3 { margin-top: 0; }
+    .price { font-size: 1.6rem; font-weight: 700; margin: 8px 0; color: #fff; }
+    .badge { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 0.78rem; background: var(--accent-soft); color: #a5b4fc; }
+    pre { background: #090b10; border: 1px solid var(--border); border-radius: 8px; padding: 14px; overflow-x: auto; font-size: 0.85rem; }
+    ul { padding-left: 18px; color: var(--muted); }
+    .notice { background: rgba(16, 185, 129, 0.1); border: 1px solid var(--green); border-radius: 8px; padding: 12px 16px; margin: 16px 0; font-size: 0.92rem; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <a href="/landing" class="brand">⚡ Smart AI Gateway</a>
+      <nav class="nav-links" aria-label="Landing Navigation">
+        <a href="#quickstart" class="btn">Quick Start</a>
+        <a href="#pricing" class="btn">Plans</a>
+        <a href="/" class="btn btn-primary">Open Gateway UI</a>
+      </nav>
+    </header>
+
+    <main>
+      <section class="hero">
+        <span class="badge">Multilingual • Offline-First • Voice-Enabled • BYOK</span>
+        <h1>One intelligent gateway to route, orchestrate and optimize AI workloads across multiple providers.</h1>
+        <p>
+          Automatically route simple queries to fast, cost-effective models and escalate complex engineering tasks to strong reasoning &amp; multi-agent DAG orchestration — with English, Hindi, and Kannada support.
+        </p>
+        <div style="display:flex; gap:12px; justify-content:center; flex-wrap:wrap;">
+          <a href="/" class="btn btn-primary">Launch Interactive Gateway</a>
+          <a href="/docs" class="btn">Explore OpenAPI Docs</a>
+        </div>
+      </section>
+
+      <section id="quickstart" aria-labelledby="qs-heading">
+        <h2 id="qs-heading">Developer Quick-Start</h2>
+        <div class="grid">
+          <div class="card">
+            <h3>1. CLI Installation</h3>
+            <pre><code>pip install -e .
+smartai login --key &lt;GATEWAY_KEY&gt;
+smartai --mode auto "Design a REST API"</code></pre>
+          </div>
+          <div class="card">
+            <h3>2. Chat Completion API</h3>
+            <pre><code>curl -X POST http://localhost:8000/v1/chat \
+  -H "X-Gateway-Key: &lt;KEY&gt;" \
+  -H "Content-Type: application/json" \
+  -d '{"messages":[{"role":"user","content":"Explain caching"}],"language":"hi"}'</code></pre>
+          </div>
+          <div class="card">
+            <h3>3. Multi-Agent Orchestration</h3>
+            <pre><code>curl -X POST http://localhost:8000/api/v1/orchestration/execute \
+  -H "X-Gateway-Key: &lt;KEY&gt;" \
+  -d '{"objective":"Build auth service","user_preference":"strong","language":"kn"}'</code></pre>
+          </div>
+        </div>
+      </section>
+
+      <section id="pricing" aria-labelledby="pricing-heading">
+        <h2 id="pricing-heading">Configurable Plans &amp; BYOK</h2>
+        <div id="billing-status-banner" class="notice">
+          BYOK (Bring Your Own Key) is preserved across all tiers. Loading plan configuration...
+        </div>
+        <div id="plans-grid" class="grid" aria-live="polite"></div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    (async function loadPlans() {
+      try {
+        const res = await fetch('/api/v1/plans');
+        const data = await res.json();
+        const banner = document.getElementById('billing-status-banner');
+        const grid = document.getElementById('plans-grid');
+        banner.textContent = data.billing_enabled
+          ? 'Billing integration is active. BYOK remains supported on all tiers.'
+          : 'Billing integration is not yet enabled (configurable deployment tiers). BYOK (Bring Your Own Key) is fully supported across all tiers.';
+        grid.innerHTML = (data.plans || []).map(p => `
+          <article class="card">
+            <h3>${p.name}</h3>
+            <div class="price">${p.price_monthly_usd === 0 ? '$0/mo' : (p.price_monthly_usd ? '$' + p.price_monthly_usd + '/mo' : (p.price_label || 'Custom'))}</div>
+            <div style="font-size:0.85rem; color:#9ca3af; margin-bottom:10px;">
+              ${p.monthly_request_limit ? p.monthly_request_limit.toLocaleString() + ' requests / month' : 'Custom request limits'}
+            </div>
+            <ul>${(p.features || []).map(f => `<li>${f}</li>`).join('')}</ul>
+          </article>
+        `).join('');
+      } catch (e) {
+        document.getElementById('plans-grid').innerHTML = '<div class="card">Unable to load plans offline.</div>';
+      }
+    })();
+  </script>
+</body>
+</html>
