@@ -45,6 +45,8 @@ def execute_native_prompt(
     prompt: str,
     mode: Optional[str] = None,
     client: Optional[GatewayClient] = None,
+    intelligence_mode: Optional[str] = None,
+    skip_analysis_banner: bool = False,
 ) -> None:
     """Executes a user prompt in normal, auto, or orchestrate mode using the existing gateway backend."""
     cfg = default_config_manager.load_config()
@@ -53,6 +55,8 @@ def execute_native_prompt(
     if selected_mode not in ("normal", "auto", "orchestrate"):
         print_error(f"Invalid mode '{selected_mode}'. Must be one of: normal, auto, orchestrate.")
         raise typer.Exit(code=1)
+
+    resolved_intelligence = (intelligence_mode or getattr(cfg, "default_mode", "auto") or "auto").strip().lower()
 
     gw = client or GatewayClient()
 
@@ -69,7 +73,7 @@ def execute_native_prompt(
             resp = gw.chat(
                 messages=[{"role": "user", "content": prompt}],
                 policy=cfg.default_policy,
-                mode=cfg.default_mode,
+                mode=resolved_intelligence,
                 temperature=cfg.default_temperature,
             )
             choices = resp.get("choices", [])
@@ -91,7 +95,7 @@ def execute_native_prompt(
             return
 
         # ORCHESTRATE MODE
-        if selected_mode != "auto":
+        if selected_mode != "auto" and not skip_analysis_banner:
             console.print("[bold cyan][SMART AI][/] Analyzing task...")
         console.print("[bold cyan][SMART AI][/] Execution mode: [bold green]ORCHESTRATION[/]")
         console.print("[bold cyan][SMART AI][/] Generating workflow...")
@@ -102,7 +106,7 @@ def execute_native_prompt(
             console.print(f"  • [cyan]{t['task_id']}[/] ({t['name']}) -> [green]{t['agent_role']}[/]")
 
         console.print("[bold cyan][SMART AI][/] Executing tasks...")
-        wf = gw.orchestrate_execute(prompt)
+        wf = gw.orchestrate_execute(prompt, user_preference=resolved_intelligence)
         wf_id = wf.get("workflow_id", "")
 
         # Interactive approval loop if paused at a human-in-the-loop checkpoint

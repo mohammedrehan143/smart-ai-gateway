@@ -8,6 +8,7 @@ from typing import Dict, List, Optional
 from app.core.config import settings
 from app.domain.circuit_breaker import default_circuit_registry
 from app.domain.entities import ChatMessage, RoutingDecision, RoutingOptions
+from app.domain.modes import GatewayMode, normalize_gateway_mode
 from app.domain.router import DeterministicRouter, default_router
 from app.orchestration.models import AgentDefinition, AgentRole, WorkflowTask
 
@@ -197,22 +198,48 @@ class RouterBridge:
         excluded_models: Optional[List[str]] = None,
     ) -> TaskModelSelection:
         """Selects an appropriate model using the existing gateway DeterministicRouter."""
-        # Role-aware strategy mapping while respecting budget pressure
+        # Role-aware strategy mapping while respecting budget pressure and intelligence mode
+        raw_pref = (user_preference or "balanced").strip().lower()
+        norm_mode = normalize_gateway_mode(raw_pref)
+        is_known_mode = raw_pref in (
+            "auto",
+            "fast",
+            "balanced",
+            "strong",
+            "expert",
+            "weak",
+            "cheap",
+            "always_strong",
+            "always_cheap",
+        )
         strategy = user_preference or "balanced"
         quality_threshold: Optional[float] = None
+        routed_mode: Optional[str] = None
 
         if budget_remaining_usd is not None and budget_remaining_usd < 0.05:
             strategy = "cost_optimized"
+        elif is_known_mode and norm_mode in (GatewayMode.STRONG, GatewayMode.EXPERT):
+            strategy = "quality_first"
+            routed_mode = norm_mode.value
+            if agent.role in (AgentRole.PLANNER, AgentRole.CODING, AgentRole.REVIEWER, AgentRole.ANALYSIS):
+                quality_threshold = 0.85
         elif agent.role in (AgentRole.SUMMARIZER,):
             strategy = "cost_optimized"
+            if is_known_mode and norm_mode == GatewayMode.FAST:
+                routed_mode = GatewayMode.FAST.value
         elif agent.role in (AgentRole.PLANNER, AgentRole.CODING, AgentRole.REVIEWER, AgentRole.ANALYSIS):
             if strategy == "balanced":
                 strategy = "quality_first"
             quality_threshold = 0.85
+            if is_known_mode and norm_mode in (GatewayMode.AUTO, GatewayMode.BALANCED):
+                routed_mode = norm_mode.value
+        elif is_known_mode:
+            routed_mode = norm_mode.value
 
         prompt_text = f"[{agent.name}] {task.name}: {task.description}"
         opts = RoutingOptions(
             policy="adaptive",
+            mode=routed_mode,
             preference=strategy,
             strategy=strategy,
             quality_threshold=quality_threshold,

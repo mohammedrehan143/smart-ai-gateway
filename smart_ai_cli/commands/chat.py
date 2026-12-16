@@ -5,12 +5,18 @@ from __future__ import annotations
 import json
 import re
 import sys
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 import typer
 from smart_ai_cli.agent_runner import AutonomousAgentRunner
 from smart_ai_cli.auth import default_auth_manager
+from smart_ai_cli.classifier import classify_task_complexity
 from smart_ai_cli.client import AuthenticationError, GatewayClient, GatewayClientError
 from smart_ai_cli.config import default_config_manager
+from smart_ai_cli.mode_selector import (
+    select_execution_mode_interactive,
+    select_intelligence_mode_interactive,
+)
+from smart_ai_cli.native_runner import execute_native_prompt
 from smart_ai_cli.ui import (
     ChatPrompt,
     console,
@@ -117,6 +123,28 @@ def parse_mode_switch_intent(text: str) -> Optional[str]:
     return None
 
 
+EXECUTION_MODES = ("normal", "auto", "orchestrate")
+INTELLIGENCE_MODES = ("auto", "fast", "balanced", "strong", "expert")
+
+
+def _apply_intelligence_mode(chosen_mode: str, client: GatewayClient) -> Tuple[str, str]:
+    """Updates model intelligence mode and returns (active_mode, active_policy)."""
+    normalized = chosen_mode.lower()
+    if normalized in ("strong", "expert"):
+        policy = "always_strong"
+    elif normalized in ("fast", "weak"):
+        normalized = "fast"
+        policy = "always_cheap"
+    else:
+        policy = "adaptive"
+
+    try:
+        client.set_session_mode(normalized)
+    except Exception:
+        pass
+    return normalized, policy
+
+
 @app.command("chat")
 def chat_cmd(
     policy: Optional[str] = typer.Option(
@@ -138,6 +166,11 @@ def chat_cmd(
         active_mode = "strong"
     elif active_policy == "always_cheap" and not mode:
         active_mode = "fast"
+
+    # Execution mode is independent of model intelligence mode
+    active_execution_mode = (getattr(cfg, "execution_mode", "normal") or "normal").strip().lower()
+    if active_execution_mode not in EXECUTION_MODES:
+        active_execution_mode = "normal"
 
     client = GatewayClient()
 
@@ -201,29 +234,82 @@ def chat_cmd(
                 f"{CHAT_INDENT}[bold green]✔[/bold green] Conversation history cleared and mode reset to Auto."
             )
             continue
-        elif user_input.startswith("/mode"):
+        elif user_input == "/mode" or user_input.startswith("/mode "):
             parts = user_input.split()
-            valid_modes = ("auto", "fast", "balanced", "strong", "expert")
-            if len(parts) > 1 and parts[1].lower() in valid_modes:
-                chosen_mode = parts[1].lower()
-                active_mode = chosen_mode
-                if chosen_mode == "strong":
-                    active_policy = "always_strong"
-                elif chosen_mode in ("fast", "weak"):
-                    active_policy = "always_cheap"
+            if len(parts) == 1:
+                selected_exec = select_execution_mode_interactive(active_execution_mode)
+                if selected_exec:
+                    active_execution_mode = selected_exec
+                    console.print(
+                        f"{CHAT_INDENT}[bold green]✔[/bold green] Execution mode set to: "
+                        f"[bold magenta]{active_execution_mode.upper()}[/bold magenta] "
+                        f"[dim](Model intelligence: {active_mode.upper()})[/dim]"
+                    )
                 else:
-                    active_policy = "adaptive"
-                try:
-                    client.set_session_mode(active_mode)
-                except Exception:
-                    pass
-                console.print(
-                    f"{CHAT_INDENT}[bold green]✔[/bold green] Switched gateway mode to: [bold magenta]{chosen_mode.upper()}[/bold magenta] (policy: [yellow]{active_policy}[/yellow])"
-                )
+                    console.print(
+                        f"{CHAT_INDENT}[dim]Execution mode unchanged ({active_execution_mode.upper()}).[/dim]"
+                    )
             else:
-                console.print(
-                    f"{CHAT_INDENT}[bold yellow]▲[/bold yellow] Usage: /mode <auto | fast | balanced | strong | expert> (Current mode: [bold cyan]{active_mode.upper()}[/bold cyan])"
-                )
+                arg = parts[1].lower()
+                if arg in EXECUTION_MODES:
+                    active_execution_mode = arg
+                    console.print(
+                        f"{CHAT_INDENT}[bold green]✔[/bold green] Execution mode set to: "
+                        f"[bold magenta]{active_execution_mode.upper()}[/bold magenta] "
+                        f"[dim](Model intelligence: {active_mode.upper()})[/dim]"
+                    )
+                elif arg in INTELLIGENCE_MODES:
+                    active_mode, active_policy = _apply_intelligence_mode(arg, client)
+                    console.print(
+                        f"{CHAT_INDENT}[bold green]✔[/bold green] Switched gateway mode to: "
+                        f"[bold magenta]{active_mode.upper()}[/bold magenta] (policy: [yellow]{active_policy}[/yellow])"
+                    )
+                else:
+                    console.print(
+                        f"{CHAT_INDENT}[bold yellow]▲[/bold yellow] Usage: /mode <normal | auto | orchestrate> "
+                        f"(Current execution mode: [bold cyan]{active_execution_mode.upper()}[/bold cyan])"
+                    )
+            continue
+        elif user_input == "/intelligence" or user_input.startswith("/intelligence "):
+            parts = user_input.split()
+            if len(parts) == 1:
+                selected_intel = select_intelligence_mode_interactive(active_mode)
+                if selected_intel:
+                    active_mode, active_policy = _apply_intelligence_mode(selected_intel, client)
+                    console.print(
+                        f"{CHAT_INDENT}[bold green]✔[/bold green] Model intelligence set to: "
+                        f"[bold magenta]{active_mode.upper()}[/bold magenta] "
+                        f"(policy: [yellow]{active_policy}[/yellow], "
+                        f"[dim]Execution mode: {active_execution_mode.upper()}[/dim])"
+                    )
+                else:
+                    console.print(
+                        f"{CHAT_INDENT}[dim]Model intelligence unchanged ({active_mode.upper()}).[/dim]"
+                    )
+            else:
+                arg = parts[1].lower()
+                if arg in INTELLIGENCE_MODES:
+                    active_mode, active_policy = _apply_intelligence_mode(arg, client)
+                    console.print(
+                        f"{CHAT_INDENT}[bold green]✔[/bold green] Model intelligence set to: "
+                        f"[bold magenta]{active_mode.upper()}[/bold magenta] "
+                        f"(policy: [yellow]{active_policy}[/yellow], "
+                        f"[dim]Execution mode: {active_execution_mode.upper()}[/dim])"
+                    )
+                else:
+                    console.print(
+                        f"{CHAT_INDENT}[bold yellow]▲[/bold yellow] Usage: /intelligence <auto | fast | balanced | strong | expert> "
+                        f"(Current intelligence: [bold cyan]{active_mode.upper()}[/bold cyan])"
+                    )
+            continue
+        elif user_input == "/status":
+            console.print(
+                f"{CHAT_INDENT}[bold cyan]Session Status:[/]\n"
+                f"{CHAT_INDENT}  Execution Mode:     [bold magenta]{active_execution_mode.upper()}[/bold magenta]\n"
+                f"{CHAT_INDENT}  Model Intelligence: [bold green]{active_mode.upper()}[/bold green] (policy: [yellow]{active_policy}[/yellow])\n"
+                f"{CHAT_INDENT}  Temperature:        [white]{active_temp}[/white]\n"
+                f"{CHAT_INDENT}  Gateway URL:        [dim]{cfg.gateway_url}[/dim]"
+            )
             continue
         elif user_input.startswith("/policy"):
             parts = user_input.split()
@@ -251,7 +337,9 @@ def chat_cmd(
                 f"{CHAT_INDENT}[bold cyan]Available chat session commands:[/]\n"
                 f"{CHAT_INDENT}  /exit, /quit      - Exit chat session\n"
                 f"{CHAT_INDENT}  /reset, /clear    - Clear conversation history and reset mode to Auto\n"
-                f"{CHAT_INDENT}  /mode <name>      - Change mode (auto, fast, balanced, strong, expert)\n"
+                f"{CHAT_INDENT}  /mode [name]      - Select execution mode (normal, auto, orchestrate)\n"
+                f"{CHAT_INDENT}  /intelligence [m] - Select model intelligence (auto, fast, balanced, strong, expert)\n"
+                f"{CHAT_INDENT}  /status           - Show active execution mode, intelligence, and policy\n"
                 f"{CHAT_INDENT}  /policy <name>    - Change policy (adaptive, always_cheap, always_strong)\n"
                 f"{CHAT_INDENT}  /do <task>        - Run autonomous task (create/edit files, run commands)\n"
                 f"{CHAT_INDENT}  /help             - Display this help message"
@@ -290,15 +378,36 @@ def chat_cmd(
             effective_prompt = clean_action_typos(user_input.split(" ", 1)[1].strip())
 
         try:
-            agent_runner.execute_interactive_turn(
-                user_input=effective_prompt,
-                conversation=conversation,
-                policy=active_policy,
-                mode=active_mode,
-                temperature=active_temp,
-                use_stream=use_stream,
-                indent=4,
-            )
+            run_orchestration = False
+            if active_execution_mode == "orchestrate":
+                run_orchestration = True
+            elif active_execution_mode == "auto":
+                console.print(f"{CHAT_INDENT}[bold cyan][SMART AI][/] Analyzing task...")
+                classification = classify_task_complexity(effective_prompt)
+                run_orchestration = classification.execution_mode == "orchestrate"
+                mode_label = "ORCHESTRATION" if run_orchestration else "NORMAL"
+                console.print(
+                    f"{CHAT_INDENT}[bold cyan][SMART AI][/] Auto-mode selected: [bold]{mode_label}[/] ({classification.reason})"
+                )
+
+            if run_orchestration:
+                execute_native_prompt(
+                    effective_prompt,
+                    mode="orchestrate",
+                    client=client,
+                    intelligence_mode=active_mode,
+                    skip_analysis_banner=(active_execution_mode == "auto"),
+                )
+            else:
+                agent_runner.execute_interactive_turn(
+                    user_input=effective_prompt,
+                    conversation=conversation,
+                    policy=active_policy,
+                    mode=active_mode,
+                    temperature=active_temp,
+                    use_stream=use_stream,
+                    indent=4,
+                )
         except AuthenticationError as exc:
             if conversation and conversation[-1].get("role") == "user":
                 conversation.pop()
