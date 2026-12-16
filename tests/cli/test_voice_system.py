@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 
 from smart_ai_cli.voice.audio import AudioDeviceStatus, VoiceActivityDetector
 from smart_ai_cli.voice.session import VoiceSession, VoiceState, handle_voice_command
-from smart_ai_cli.voice.stt import FasterWhisperSTT, STTUnavailableError, TranscriptionResult
+from smart_ai_cli.voice.stt import ShrutiSTT, STTUnavailableError, TranscriptionResult
 from smart_ai_cli.voice.tts import (
     SystemTTSFallback,
     SystemVoiceInfo,
@@ -41,7 +41,7 @@ def _make_mock_session(
     audio.is_speaking = False
     audio.play_audio.return_value = True
 
-    stt = MagicMock(spec=FasterWhisperSTT)
+    stt = MagicMock(spec=ShrutiSTT)
     stt.is_loaded = not stt_fail_init
     if stt_fail_init:
         stt.initialize.side_effect = STTUnavailableError("mock stt init error")
@@ -88,13 +88,15 @@ def test_voice_activation_banner_and_stop(capsys):
     assert ok is True
     assert session.state.active is True
     out = capsys.readouterr().out
-    assert "SMART AI VOICE MODE" in out
-    assert "Status: Initializing" in out
+    assert "SMART AI GATEWAY - VOICE" in out
+    assert "Initializing voice engine..." in out
+    assert "Loading Shruti model..." in out
+    assert "Microphone initialized" in out
+    assert "Voice Agent: ACTIVE" in out
     assert "Language: English" in out
-    assert "Execution mode: AUTO" in out
+    assert "Execution Mode: AUTO" in out
     assert "Intelligence: STRONG" in out
-    assert "Voice mode activated." in out
-    assert "Listening... Speak now." in out
+    assert "Listening..." in out
 
     handle_voice_command("/voice stop", state=session.state, session=session)
     assert session.state.active is False
@@ -115,8 +117,20 @@ def test_voice_status_language_mute_unmute_help(capsys):
     handle_voice_command("/voice language hindi", state=session.state, session=session)
     assert session.state.language == "hi"
 
+    handle_voice_command("/voice language hinglish", state=session.state, session=session)
+    assert session.state.language == "hinglish"
+
+    handle_voice_command("/voice language auto", state=session.state, session=session)
+    assert session.state.language == "auto"
+
     handle_voice_command("/voice language english", state=session.state, session=session)
     assert session.state.language == "en"
+
+    handle_voice_command("/voice push", state=session.state, session=session)
+    assert session.state.capture_mode == "push"
+
+    handle_voice_command("/voice continuous", state=session.state, session=session)
+    assert session.state.capture_mode == "continuous"
 
     handle_voice_command("/voice mute", state=session.state, session=session)
     assert session.state.muted is True
@@ -127,7 +141,8 @@ def test_voice_status_language_mute_unmute_help(capsys):
     handle_voice_command("/voice help", state=session.state, session=session)
     help_out = capsys.readouterr().out
     assert "/voice stop" in help_out
-    assert "/voice language hindi" in help_out
+    assert "/voice language" in help_out
+    assert "hindi" in help_out
 
 
 def test_english_transcription_and_speech_output():
@@ -289,7 +304,7 @@ def test_network_failure_during_ai_response_recovers(capsys):
     keep = session.process_turn(pre_captured_audio=[0.1])
     assert keep is True
     normalized = " ".join(capsys.readouterr().out.split())
-    assert "Recovering and returning to listening" in normalized
+    assert "returning to listening" in normalized
 
 
 def test_existing_cli_commands_remain_compatible():
@@ -303,21 +318,36 @@ def test_existing_cli_commands_remain_compatible():
     assert "ask" in res.output
 
 
-def test_faster_whisper_stt_transcribe_uses_transcribe_not_translate():
-    stt = FasterWhisperSTT(model_size="small")
+def test_shruti_stt_transcribe_and_stream():
+    stt = ShrutiSTT()
     fake_model = MagicMock()
-    fake_model.transcribe.return_value = (
-        [SimpleNamespace(text="नमस्ते Python")],
-        SimpleNamespace(language="hi", language_probability=0.98),
-    )
+    fake_model.transcribe.return_value = {
+        "text": "नमस्ते Python",
+        "language": "hi",
+        "ttft_ms": 11.2,
+        "decode_tps": 42.0,
+    }
+    fake_model.stream.return_value = [
+        {"text": "Hello", "pending": "world", "language": "en", "pass_ms": 5.0},
+        {"text": "world", "pending": "", "language": "en", "pass_ms": 3.0},
+    ]
     stt._model = fake_model
 
     res = stt.transcribe([0.0, 0.1], language="hi", is_partial=False)
     assert res.text == "नमस्ते Python"
     assert res.language == "hi"
     _, kwargs = fake_model.transcribe.call_args
-    assert kwargs["task"] == "transcribe"
-    assert kwargs["vad_filter"] is True
+    assert kwargs["language"] == "hi"
+
+    # Hinglish / auto passes language=None so Shruti auto-detects mixed speech
+    stt.transcribe([0.0, 0.1], language="hinglish")
+    _, kw_hinglish = fake_model.transcribe.call_args
+    assert kw_hinglish["language"] is None
+
+    streamed = list(stt.stream_transcribe([[0.0] * 16000, [0.0] * 16000], language="auto"))
+    assert len(streamed) == 2
+    assert streamed[-1].text == "Hello world"
+    assert streamed[-1].is_partial is False
 
 
 def test_dashboard_voice_controls_present():

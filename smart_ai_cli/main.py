@@ -139,16 +139,17 @@ app.add_typer(orchestrate_app, name="orchestrate")
 
 @app.command(name="voice")
 def voice_cmd(
-    args: Optional[List[str]] = typer.Argument(None, help="Optional voice subcommand: stop, status, language <english|hindi>, help"),
+    args: Optional[List[str]] = typer.Argument(None, help="Optional voice subcommand: stop, status, language <english|hindi|hinglish|auto>, push, continuous, help"),
 ) -> None:
-    """Open or control the browser-native voice interface."""
+    """Start or control the native CLI voice agent (Shruti / Cactus Whistle)."""
+    from smart_ai_cli.agent_runner import AutonomousAgentRunner
     from smart_ai_cli.client import GatewayClient
     from smart_ai_cli.config import default_config_manager
     from smart_ai_cli.voice.session import VoiceState, handle_voice_command
 
     cfg = default_config_manager.load_config()
     state = VoiceState(
-        language=getattr(cfg, "voice_language", "en"),
+        language=getattr(cfg, "voice_language", "auto"),
         execution_mode=cfg.execution_mode,
         intelligence_mode=cfg.default_mode,
         policy=cfg.default_policy,
@@ -157,7 +158,9 @@ def voice_cmd(
     )
     cmd = "/voice" + (" " + " ".join(args) if args else "")
     client = GatewayClient()
-    handle_voice_command(cmd, state=state, client=client)
+    agent_runner = AutonomousAgentRunner(client=client)
+    conversation: List[dict] = []
+    handle_voice_command(cmd, state=state, client=client, agent_runner=agent_runner, conversation=conversation)
 
 
 if __name__ == "__main__":

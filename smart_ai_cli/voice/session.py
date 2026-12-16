@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import sys
 import threading
-import webbrowser
+import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
-from urllib.parse import urlencode
 
 from smart_ai_cli.agent_runner import AutonomousAgentRunner
 from smart_ai_cli.classifier import classify_task_complexity
@@ -16,7 +15,7 @@ from smart_ai_cli.config import default_config_manager
 from smart_ai_cli.native_runner import execute_native_prompt
 from smart_ai_cli.ui import console
 from smart_ai_cli.voice.audio import AudioDeviceStatus, AudioEngine, AudioUnavailableError, check_audio_devices
-from smart_ai_cli.voice.stt import FasterWhisperSTT, STTUnavailableError, TranscriptionResult
+from smart_ai_cli.voice.stt import SHRUTI_FILE, ShrutiSTT, STTUnavailableError, TranscriptionResult
 from smart_ai_cli.voice.tts import TTSManager, TTSStatus, TTSUnavailableError
 
 VOICE_INDENT = "    "
@@ -27,38 +26,43 @@ _HINDI_SYSTEM_HINT = (
 
 
 def _lang_display_name(code: str) -> str:
-    c = (code or "en").lower()
+    c = (code or "auto").lower()
     if c == "hi":
         return "Hindi"
-    if c == "auto":
-        return "Auto (English/Hindi)"
-    return "English"
+    if c == "hinglish":
+        return "Hinglish"
+    if c == "en":
+        return "English"
+    return "Auto Detect"
 
 
 @dataclass
 class VoiceState:
-    language: str = "en"
+    language: str = "auto"
     muted: bool = False
     active: bool = False
+    capture_mode: str = "continuous"  # continuous | push
     execution_mode: str = "auto"
     intelligence_mode: str = "strong"
     policy: str = "adaptive"
     temperature: float = 0.2
     use_stream: bool = True
-    session_id: str = ""
-    session_url: str = ""
-    status: str = "idle"
-    browser_opened: bool = False
+    pending_transcript: str = ""
 
 
 def print_voice_help(indent: str = VOICE_INDENT) -> None:
     console.print(
         f"{indent}[bold cyan]Voice Mode Commands:[/]\n"
-        f"{indent}  /voice                   - Open the dashboard voice interface in your browser\n"
-        f"{indent}  /voice stop              - Stop the active voice session\n"
-        f"{indent}  /voice status            - Show voice session state and selected language\n"
-        f"{indent}  /voice language english  - Switch voice language to English (en-IN)\n"
-        f"{indent}  /voice language hindi    - Switch voice language to Hindi (hi-IN)\n"
+        f"{indent}  /voice                   - Start the native CLI voice agent (Shruti / Cactus Whistle)\n"
+        f"{indent}  /voice stop              - Stop the active voice session and return to normal CLI\n"
+        f"{indent}  /voice status            - Show voice engine, Shruti model, microphone, and TTS status\n"
+        f"{indent}  /voice language          - Show current voice language\n"
+        f"{indent}  /voice language <lang>   - Set language: english | hindi | hinglish | auto\n"
+        f"{indent}  /voice push              - Enable push-to-talk mode\n"
+        f"{indent}  /voice continuous        - Enable continuous listening mode\n"
+        f"{indent}  /voice mute              - Mute spoken AI responses\n"
+        f"{indent}  /voice unmute            - Unmute spoken AI responses\n"
+        f"{indent}  /voice replay            - Replay the last spoken AI response\n"
         f"{indent}  /voice help              - Show this voice help message"
     )
 
@@ -66,7 +70,7 @@ def print_voice_help(indent: str = VOICE_INDENT) -> None:
 def print_voice_status(
     state: VoiceState,
     mic_status: Optional[AudioDeviceStatus] = None,
-    stt: Optional[FasterWhisperSTT] = None,
+    stt: Optional[ShrutiSTT] = None,
     tts: Optional[TTSManager] = None,
     tts_status: Optional[TTSStatus] = None,
     indent: str = VOICE_INDENT,
@@ -81,7 +85,7 @@ def print_voice_status(
         else f"[bold red]Unavailable[/] ({mic_status.error or 'No microphone'})"
     )
     stt_state = "Loaded" if (stt and stt.is_loaded) else "Lazy (loads on /voice)"
-    stt_text = f"{cfg.voice_stt_engine} ({cfg.voice_stt_model_size}) - {stt_state}"
+    stt_text = f"Shruti / Cactus Whistle ({SHRUTI_FILE}) - {stt_state}"
 
     if tts_status:
         if tts_status.active_engine == "mithi":
@@ -93,7 +97,7 @@ def print_voice_status(
             if tts_status.system_has_hi:
                 langs.append("hi")
             lang_str = ", ".join(langs) if langs else "none"
-            tts_text = f"[yellow]System Fallback[/] (OS voices: {lang_str})"
+            tts_text = f"[bold green]Windows System TTS[/] (voices: {lang_str})"
         else:
             tts_text = f"[bold red]Unavailable[/] ({tts_status.mithi_error or 'No TTS engine'})"
     else:
@@ -101,10 +105,11 @@ def print_voice_status(
 
     console.print(
         f"{indent}[bold cyan]Voice Status:[/]\n"
-        f"{indent}  Active:         {'[bold green]Yes[/]' if state.active else '[dim]No[/]'}\n"
+        f"{indent}  Voice Agent:    {'[bold green]ACTIVE[/]' if state.active else '[dim]Inactive[/]'}\n"
+        f"{indent}  Capture Mode:   [bold]{state.capture_mode.title()}[/]\n"
         f"{indent}  Microphone:     {mic_text}\n"
-        f"{indent}  STT:            {stt_text}\n"
-        f"{indent}  TTS:            {tts_text}\n"
+        f"{indent}  STT Engine:     {stt_text}\n"
+        f"{indent}  TTS Engine:     {tts_text}\n"
         f"{indent}  Language:       [bold magenta]{_lang_display_name(state.language)}[/]\n"
         f"{indent}  Spoken Output:  {'[yellow]Muted[/]' if state.muted else '[bold green]Unmuted[/]'}\n"
         f"{indent}  Execution Mode: [bold]{state.execution_mode.upper()}[/]\n"
@@ -122,7 +127,7 @@ class VoiceSession:
         conversation: List[Dict[str, Any]],
         state: Optional[VoiceState] = None,
         audio_engine: Optional[AudioEngine] = None,
-        stt: Optional[FasterWhisperSTT] = None,
+        stt: Optional[ShrutiSTT] = None,
         tts: Optional[TTSManager] = None,
     ):
         cfg = default_config_manager.load_config()
@@ -143,7 +148,7 @@ class VoiceSession:
             input_device=cfg.voice_input_device,
             vad_sensitivity=cfg.voice_vad_sensitivity,
         )
-        self.stt = stt or FasterWhisperSTT(model_size=cfg.voice_stt_model_size)
+        self.stt = stt or ShrutiSTT()
         self.tts = tts or TTSManager(
             engine=cfg.voice_tts_engine,
             voice=cfg.voice_tts_voice,
@@ -152,18 +157,16 @@ class VoiceSession:
         self.mic_status: Optional[AudioDeviceStatus] = None
         self.tts_status: Optional[TTSStatus] = None
         self._stdin_thread: Optional[threading.Thread] = None
+        self._last_submitted_text: str = ""
+        self._last_submitted_at: float = 0.0
 
     def initialize(self) -> bool:
-        """Displays startup banner, checks microphone, and loads STT + TTS models."""
+        """Displays startup banner, checks microphone, and loads Shruti/Cactus + TTS."""
         console.print(
-            f"\n{VOICE_INDENT}[bold cyan]SMART AI VOICE MODE[/]\n\n"
-            f"{VOICE_INDENT}- Status: Initializing\n"
-            f"{VOICE_INDENT}- Microphone: Checking\n"
-            f"{VOICE_INDENT}- Speech recognition: Loading\n"
-            f"{VOICE_INDENT}- Speech output: Loading\n"
-            f"{VOICE_INDENT}- Language: {_lang_display_name(self.state.language)}\n"
-            f"{VOICE_INDENT}- Execution mode: {self.state.execution_mode.upper()}\n"
-            f"{VOICE_INDENT}- Intelligence: {self.state.intelligence_mode.upper()}\n"
+            f"\n{VOICE_INDENT}[bold cyan]╔══════════════════════════════════════════╗[/]\n"
+            f"{VOICE_INDENT}[bold cyan]║        SMART AI GATEWAY - VOICE          ║[/]\n"
+            f"{VOICE_INDENT}[bold cyan]╚══════════════════════════════════════════╝[/]\n\n"
+            f"{VOICE_INDENT}Initializing voice engine..."
         )
 
         self.mic_status = check_audio_devices(
@@ -172,27 +175,29 @@ class VoiceSession:
         )
         if not self.mic_status.available:
             console.print(
-                f"{VOICE_INDENT}[bold red]✖[/] Microphone unavailable: {self.mic_status.error or 'No input device'}"
+                f"{VOICE_INDENT}[bold red]✖[/] Microphone unavailable: {self.mic_status.error or 'No input device'}\n"
+                f"{VOICE_INDENT}  [dim]Windows setup: pip install cactus-compute sounddevice numpy[/dim]"
             )
             return False
 
-        self.tts_status = self.tts.initialize()
-
+        console.print(f"{VOICE_INDENT}Loading Shruti model...")
         try:
-            self.stt.initialize()
+            self.stt.initialize(on_status=lambda msg: console.print(f"{VOICE_INDENT}[dim]{msg}[/dim]"))
         except STTUnavailableError as exc:
-            console.print(f"{VOICE_INDENT}[bold red]✖[/] Speech recognition failed to load: {exc}")
+            console.print(
+                f"{VOICE_INDENT}[bold red]✖[/] Shruti speech recognition failed to load: {exc}\n"
+                f"{VOICE_INDENT}  [dim]Windows setup: pip install cactus-compute sounddevice numpy[/dim]"
+            )
             return False
+
+        console.print(f"{VOICE_INDENT}Microphone initialized ({self.mic_status.input_device_name}).")
+        self.tts_status = self.tts.initialize()
         if self.tts_status.active_engine == "unavailable":
             console.print(
                 f"{VOICE_INDENT}[bold yellow]▲[/] TTS unavailable ({self.tts_status.mithi_error or 'no voice found'}). "
                 "Continuing with text-only responses."
             )
         elif self.tts_status.active_engine == "system":
-            console.print(
-                f"{VOICE_INDENT}[bold yellow]▲[/] Mithi TTS unavailable ({self.tts_status.mithi_error}); "
-                "using system speech fallback."
-            )
             if self.state.language == "hi" and not self.tts_status.system_has_hi:
                 console.print(
                     f"{VOICE_INDENT}[bold yellow]▲[/] No Hindi system voice is installed; Hindi speech output will be skipped."
@@ -200,13 +205,26 @@ class VoiceSession:
 
         self.state.active = True
         self.audio.reset_stop()
-        console.print(f"{VOICE_INDENT}[bold green]Voice mode activated.[/]\n")
-        console.print(f"{VOICE_INDENT}[bold cyan]Listening... Speak now.[/] [dim](Type /voice stop or press Ctrl+C to exit)[/dim]")
+        console.print(
+            f"\n{VOICE_INDENT}[bold green]Voice Agent: ACTIVE[/]\n"
+            f"{VOICE_INDENT}Language: [bold magenta]{_lang_display_name(self.state.language)}[/]\n"
+            f"{VOICE_INDENT}Execution Mode: [bold]{self.state.execution_mode.upper()}[/]\n"
+            f"{VOICE_INDENT}Intelligence: [bold]{self.state.intelligence_mode.upper()}[/]\n"
+            f"{VOICE_INDENT}Capture Mode: [bold]{self.state.capture_mode.title()}[/]\n"
+        )
+        if self.state.capture_mode == "push":
+            console.print(f"{VOICE_INDENT}[bold cyan]Push-to-talk ready.[/] [dim](Press Enter to start/stop speaking, or /voice stop)[/dim]")
+        else:
+            console.print(f"{VOICE_INDENT}[bold cyan]Listening...[/] [dim](Type /voice stop or press Ctrl+C to exit)[/dim]")
         return True
 
     def stop(self) -> None:
         self.state.active = False
         self.audio.stop_all()
+        try:
+            self.tts.stop()
+        except Exception:
+            pass
 
     def _sync_language_hint(self) -> None:
         """Ensures conversation system prompt reflects Hindi voice preference without duplicating hints."""
@@ -296,7 +314,28 @@ class VoiceSession:
                     pass
 
             try:
-                audio_data = self.audio.capture_utterance(on_partial_audio=_on_partial)
+                if self.state.capture_mode == "push":
+                    console.print(f"{VOICE_INDENT}[dim]Press Enter to start speaking (or /voice stop)...[/dim]")
+                    if hasattr(sys.stdin, "isatty") and sys.stdin.isatty():
+                        line = sys.stdin.readline().strip()
+                        if line.startswith("/voice"):
+                            handle_voice_command(line, state=self.state, session=self)
+                            return self.state.active
+                    release_evt = threading.Event()
+                    console.print(f"{VOICE_INDENT}[bold red]● Recording...[/] [dim](Press Enter when done)[/dim]")
+                    def _wait_release() -> None:
+                        try:
+                            sys.stdin.readline()
+                        except Exception:
+                            pass
+                        release_evt.set()
+                    if hasattr(sys.stdin, "isatty") and sys.stdin.isatty():
+                        threading.Thread(target=_wait_release, daemon=True).start()
+                    else:
+                        release_evt.set()
+                    audio_data = self.audio.capture_push_to_talk(release_evt, on_partial_audio=_on_partial)
+                else:
+                    audio_data = self.audio.capture_utterance(on_partial_audio=_on_partial)
             except AudioUnavailableError as exc:
                 console.print(f"{VOICE_INDENT}[bold red]✖[/] Microphone error: {exc}")
                 self.stop()
@@ -319,18 +358,28 @@ class VoiceSession:
         if not recognized:
             return self.state.active
 
+        # Prevent accidental duplicate submissions within 2 seconds
+        now = time.monotonic()
+        if recognized == self._last_submitted_text and (now - self._last_submitted_at) < 2.0:
+            return self.state.active
+        self._last_submitted_text = recognized
+        self._last_submitted_at = now
+        self.state.pending_transcript = recognized
+
         lang_tag = result.language.upper()
         console.print(f"\n{VOICE_INDENT}[bold cyan]You ({lang_tag}):[/] {recognized}")
 
         reply: Optional[str] = None
         try:
             reply = self._execute_prompt(recognized)
+            self.state.pending_transcript = ""
         except AuthenticationError as exc:
-            console.print(f"{VOICE_INDENT}[bold red]✖[/] Authentication error: {exc}")
+            console.print(f"{VOICE_INDENT}[bold red]✖[/] Authentication error: {exc} (Transcript preserved)")
             return self.state.active
         except GatewayClientError as exc:
             console.print(
-                f"{VOICE_INDENT}[bold red]✖[/] Network/Gateway error: {exc}. Recovering and returning to listening..."
+                f"{VOICE_INDENT}[bold red]✖[/] Network/Gateway error (Render cold start or offline): {exc}. "
+                "Transcript preserved — returning to listening..."
             )
             return self.state.active
         except Exception as exc:
@@ -394,129 +443,6 @@ class VoiceSession:
             console.print(f"{VOICE_INDENT}[dim]Voice mode stopped. Returned to normal CLI.[/dim]\n")
 
 
-def _normalize_voice_lang(code: str) -> str:
-    c = (code or "en").lower().strip()
-    return "hi" if c in ("hi", "hindi") else "en"
-
-
-def _build_voice_dashboard_url(base_url: str, language: str, session_id: str = "") -> str:
-    clean_base = (base_url or "http://localhost:8000").rstrip("/")
-    params: Dict[str, str] = {"voice": "1", "lang": _normalize_voice_lang(language)}
-    if session_id:
-        params["voice_session"] = session_id
-    return f"{clean_base}/?{urlencode(params)}"
-
-
-def open_browser_voice_session(
-    state: VoiceState,
-    client: Optional[GatewayClient] = None,
-    browser_opener: Callable[[str], bool] = webbrowser.open,
-    indent: str = VOICE_INDENT,
-) -> None:
-    """Opens the dashboard's browser-native voice interface without passing any API key in the URL."""
-    cfg = default_config_manager.load_config()
-    base_url = getattr(client, "base_url", None) or cfg.gateway_url
-    lang = _normalize_voice_lang(state.language)
-    state.language = lang
-
-    session_id = ""
-    activation_status = "Pending browser confirmation"
-    if client is not None:
-        try:
-            created = client.create_voice_session(language=lang)
-            session_id = str(created.get("session_id") or "")
-            state.session_id = session_id
-            state.status = str(created.get("status") or "pending_browser")
-            state.active = bool(created.get("active", True))
-        except Exception as exc:
-            activation_status = f"Dashboard opened (session control unavailable: {exc})"
-            state.status = "pending_browser"
-            state.active = True
-    else:
-        state.status = "pending_browser"
-        state.active = True
-
-    url = _build_voice_dashboard_url(base_url, lang, session_id=session_id)
-    state.session_url = url
-
-    opened = False
-    try:
-        opened = bool(browser_opener(url))
-    except Exception:
-        opened = False
-    state.browser_opened = opened
-
-    console.print(
-        f"{indent}[bold cyan]SMART AI VOICE INTERFACE (Browser-Native)[/]\n"
-        f"{indent}  Voice URL:         [link={url}]{url}[/link]\n"
-        f"{indent}  Activation Status: [bold green]{activation_status}[/]"
-        + (" [dim](browser launched)[/dim]\n" if opened else " [yellow](open URL manually in your browser)[/yellow]\n")
-        + f"{indent}  Language:          [bold magenta]{_lang_display_name(lang)} ({'hi-IN' if lang == 'hi' else 'en-IN'})[/]\n"
-        f"{indent}  Authentication:    Uses your existing dashboard login/session (no API key in URL).\n"
-        f"{indent}  [bold yellow]Action Required:[/]   Microphone capture runs in your browser, not the CLI.\n"
-        f"{indent}                     Confirm microphone activation in the browser by clicking the Mic button."
-    )
-
-
-def stop_browser_voice_session(
-    state: VoiceState,
-    client: Optional[GatewayClient] = None,
-    indent: str = VOICE_INDENT,
-) -> None:
-    """Stops the active browser voice session via secure session control, or instructs the user."""
-    if state.session_id and client is not None:
-        try:
-            resp = client.stop_voice_session(state.session_id)
-            state.active = bool(resp.get("active", False))
-            state.status = str(resp.get("status") or "stopped")
-            console.print(
-                f"{indent}[bold green]✔[/] Voice session [dim]{state.session_id[:8]}[/dim] stopped via secure session control."
-            )
-            return
-        except Exception as exc:
-            state.active = False
-            state.status = "unknown"
-            console.print(
-                f"{indent}[bold yellow]▲[/] Could not reach browser voice session control ({exc}).\n"
-                f"{indent}  Please stop the voice session directly in your browser (click ⏹ Stop)."
-            )
-            return
-
-    state.active = False
-    state.status = "stopped"
-    console.print(
-        f"{indent}[bold yellow]▲[/] No remotely controllable browser voice session is registered.\n"
-        f"{indent}  If voice is currently running in your browser, please click ⏹ Stop in the dashboard."
-    )
-
-
-def print_browser_voice_status(
-    state: VoiceState,
-    client: Optional[GatewayClient] = None,
-    indent: str = VOICE_INDENT,
-) -> None:
-    """Displays voice session state and selected language."""
-    if state.session_id and client is not None:
-        try:
-            remote = client.get_voice_session(state.session_id)
-            state.status = str(remote.get("status") or state.status)
-            state.active = bool(remote.get("active", state.active))
-            if remote.get("language") in ("en", "hi"):
-                state.language = remote["language"]
-        except Exception:
-            pass
-
-    console.print(
-        f"{indent}[bold cyan]Voice Status:[/]\n"
-        f"{indent}  Session State:  [bold]{state.status}[/] ({'Active' if state.active else 'Inactive'})\n"
-        f"{indent}  Language:       [bold magenta]{_lang_display_name(state.language)}[/]\n"
-        f"{indent}  Audio Capture:  Browser (Web Speech API — CLI does not capture microphone audio)\n"
-        + (f"{indent}  Voice URL:      {state.session_url}\n" if state.session_url else "")
-        + f"{indent}  Execution Mode: [bold]{state.execution_mode.upper()}[/]\n"
-        f"{indent}  Intelligence:   [bold]{state.intelligence_mode.upper()}[/]"
-    )
-
-
 def handle_voice_command(
     user_input: str,
     state: VoiceState,
@@ -525,94 +451,102 @@ def handle_voice_command(
     conversation: Optional[List[Dict[str, Any]]] = None,
     session: Optional[VoiceSession] = None,
     session_factory: Optional[Callable[..., VoiceSession]] = None,
-    browser_opener: Callable[[str], bool] = webbrowser.open,
 ) -> Optional[VoiceSession]:
-    """Handles `/voice` and all `/voice <subcommand>` commands without conflicting with /mode or /intelligence."""
+    """Handles `/voice` and all `/voice <subcommand>` commands natively in the CLI."""
     parts = user_input.strip().split()
     sub = parts[1].lower() if len(parts) > 1 else ""
 
     if not sub:
-        if session_factory is not None and client is not None and agent_runner is not None and conversation is not None:
-            factory = session_factory
-            new_session = factory(
-                client=client,
-                agent_runner=agent_runner,
-                conversation=conversation,
-                state=state,
-            )
-            new_session.run()
-            return new_session
-        open_browser_voice_session(state=state, client=client, browser_opener=browser_opener)
-        return session
+        if session and session.state.active:
+            console.print(f"{VOICE_INDENT}[dim]Voice mode is already active.[/dim]")
+            return session
+        if client is None or agent_runner is None or conversation is None:
+            console.print(f"{VOICE_INDENT}[bold red]✖[/] Cannot start voice session without active chat context.")
+            return session
+        factory = session_factory or VoiceSession
+        new_session = factory(
+            client=client,
+            agent_runner=agent_runner,
+            conversation=conversation,
+            state=state,
+        )
+        new_session.run()
+        return new_session
 
     if sub == "stop":
         if session and session.state.active:
             session.stop()
-        elif state.session_id or state.active:
-            stop_browser_voice_session(state=state, client=client)
+            console.print(f"{VOICE_INDENT}[bold green]✔[/] Voice agent stopped.")
         else:
             state.active = False
-            state.status = "stopped"
-            console.print(
-                f"{indent_or_default()}Voice session is not active in CLI. "
-                "If a browser voice tab is open, stop it directly in the browser (click ⏹ Stop)."
-            )
+            console.print(f"{VOICE_INDENT}[dim]Voice mode is not active.[/dim]")
         return session
 
     if sub == "status":
-        if session is not None:
-            print_voice_status(
-                state=state,
-                mic_status=session.mic_status,
-                stt=session.stt,
-                tts=session.tts,
-                tts_status=session.tts_status,
-            )
-        else:
-            print_browser_voice_status(state=state, client=client)
+        print_voice_status(
+            state=state,
+            mic_status=session.mic_status if session else None,
+            stt=session.stt if session else None,
+            tts=session.tts if session else None,
+            tts_status=session.tts_status if session else None,
+        )
         return session
 
     if sub in ("language", "lang"):
         if len(parts) < 3:
             console.print(
-                f"{VOICE_INDENT}[bold yellow]▲[/] Usage: /voice language <english | hindi> "
-                f"(Current: [bold cyan]{_lang_display_name(state.language)}[/bold cyan])"
+                f"{VOICE_INDENT}[bold cyan]Current Voice Language:[/] [bold magenta]{_lang_display_name(state.language)}[/]\n"
+                f"{VOICE_INDENT}[dim]Usage: /voice language <english | hindi | hinglish | auto>[/dim]"
             )
             return session
         target = parts[2].lower()
         if target in ("english", "en"):
             state.language = "en"
-            if state.session_id and client is not None:
-                try:
-                    client.update_voice_session_language(state.session_id, "en")
-                except Exception:
-                    pass
-            console.print(f"{VOICE_INDENT}[bold green]✔[/] Voice language set to: [bold magenta]English (en-IN)[/]")
+            console.print(f"{VOICE_INDENT}[bold green]✔[/] Voice language set to: [bold magenta]English[/]")
         elif target in ("hindi", "hi"):
             state.language = "hi"
-            if state.session_id and client is not None:
-                try:
-                    client.update_voice_session_language(state.session_id, "hi")
-                except Exception:
-                    pass
-            console.print(f"{VOICE_INDENT}[bold green]✔[/] Voice language set to: [bold magenta]Hindi (hi-IN)[/]")
+            console.print(f"{VOICE_INDENT}[bold green]✔[/] Voice language set to: [bold magenta]Hindi[/]")
+        elif target in ("hinglish",):
+            state.language = "hinglish"
+            console.print(f"{VOICE_INDENT}[bold green]✔[/] Voice language set to: [bold magenta]Hinglish (Auto)[/]")
+        elif target in ("auto",):
+            state.language = "auto"
+            console.print(f"{VOICE_INDENT}[bold green]✔[/] Voice language set to: [bold magenta]Auto Detect[/]")
         else:
             console.print(
                 f"{VOICE_INDENT}[bold yellow]▲[/] Unsupported voice language '{parts[2]}'. "
-                "Supported languages: english, hindi."
+                "Supported: english, hindi, hinglish, auto."
             )
+        return session
+
+    if sub == "push":
+        state.capture_mode = "push"
+        console.print(f"{VOICE_INDENT}[bold green]✔[/] Capture mode set to: [bold cyan]Push-to-Talk[/]")
+        return session
+
+    if sub == "continuous":
+        state.capture_mode = "continuous"
+        console.print(f"{VOICE_INDENT}[bold green]✔[/] Capture mode set to: [bold cyan]Continuous Listening[/]")
         return session
 
     if sub == "mute":
         state.muted = True
         if session:
             session.audio.interrupt_playback()
+            session.tts.stop()
         console.print(f"{VOICE_INDENT}[bold green]✔[/] Voice spoken responses [yellow]muted[/yellow].")
         return session
 
     if sub == "unmute":
         state.muted = False
         console.print(f"{VOICE_INDENT}[bold green]✔[/] Voice spoken responses [bold green]unmuted[/bold green].")
+        return session
+
+    if sub == "replay":
+        if session and session.tts.last_text:
+            session._speak_response(session.tts.last_text, lang=session.tts.last_lang)
+        else:
+            console.print(f"{VOICE_INDENT}[dim]No previous AI response to replay.[/dim]")
         return session
 
     if sub == "help":
@@ -622,7 +556,3 @@ def handle_voice_command(
     console.print(f"{VOICE_INDENT}[bold yellow]▲[/] Unknown /voice subcommand '{sub}'.")
     print_voice_help()
     return session
-
-
-def indent_or_default() -> str:
-    return VOICE_INDENT

@@ -134,6 +134,7 @@ class AudioEngine:
 
         self._stop_event = threading.Event()
         self._playback_stop_event = threading.Event()
+        self._capture_lock = threading.Lock()
         self._is_speaking_lock = threading.Lock()
         self._is_speaking = False
         self._echo_cooldown_until = 0.0
@@ -176,7 +177,7 @@ class AudioEngine:
 
         vad = VoiceActivityDetector(sensitivity=self.vad_sensitivity, sample_rate=self.sample_rate)
         block_size = int(self.sample_rate * 0.03)  # 30ms frames
-        audio_q: queue.Queue = queue.Queue()
+        audio_q: queue.Queue = queue.Queue(maxsize=256)
 
         def _callback(indata, frames, time_info, status):
             if self._stop_event.is_set():
@@ -184,7 +185,10 @@ class AudioEngine:
             # Echo gate: ignore frames while assistant is speaking or within cooldown tail
             if self.is_speaking or time.monotonic() < self._echo_cooldown_until:
                 return
-            audio_q.put(indata[:, 0].copy())
+            try:
+                audio_q.put_nowait(indata[:, 0].copy())
+            except queue.Full:
+                pass
 
         speech_frames: List[Any] = []
         pre_buffer: List[Any] = []
@@ -197,6 +201,8 @@ class AudioEngine:
         partial_interval_frames = int(1.5 / 0.03)  # ~1.5s chunked partial callback
         frames_since_partial = 0
 
+        if not self._capture_lock.acquire(blocking=False):
+            raise AudioUnavailableError("Microphone capture is already active.")
         try:
             with sd.InputStream(
                 samplerate=self.sample_rate,
@@ -243,10 +249,76 @@ class AudioEngine:
                         break
         except Exception as exc:
             raise AudioUnavailableError(f"Microphone capture failed: {exc}") from exc
+        finally:
+            self._capture_lock.release()
 
         if not speaking_started or len(speech_frames) < min_speech_frames:
             return None
 
+        return np.concatenate(speech_frames).astype(np.float32)
+
+    def capture_push_to_talk(
+        self,
+        release_event: threading.Event,
+        on_partial_audio: Optional[Callable[[Any], None]] = None,
+    ) -> Optional[Any]:
+        """Captures microphone audio until `release_event` or `self._stop_event` is set."""
+        try:
+            import numpy as np
+            import sounddevice as sd
+        except ImportError as exc:
+            raise AudioUnavailableError(f"Audio dependencies unavailable: {exc}") from exc
+
+        if not self._capture_lock.acquire(blocking=False):
+            raise AudioUnavailableError("Microphone capture is already active.")
+
+        block_size = int(self.sample_rate * 0.03)
+        audio_q: queue.Queue = queue.Queue(maxsize=256)
+        speech_frames: List[Any] = []
+        max_total_frames = max(1, int(self.max_utterance_sec / 0.03))
+        min_speech_frames = max(1, int(self.min_speech_sec / 0.03))
+        partial_interval_frames = int(1.5 / 0.03)
+        frames_since_partial = 0
+
+        def _callback(indata, frames, time_info, status):
+            if self._stop_event.is_set() or release_event.is_set():
+                return
+            try:
+                audio_q.put_nowait(indata[:, 0].copy())
+            except queue.Full:
+                pass
+
+        try:
+            with sd.InputStream(
+                samplerate=self.sample_rate,
+                channels=1,
+                dtype="float32",
+                blocksize=block_size,
+                device=self.input_device,
+                callback=_callback,
+            ):
+                while not self._stop_event.is_set() and not release_event.is_set():
+                    try:
+                        frame = audio_q.get(timeout=0.08)
+                    except queue.Empty:
+                        continue
+                    speech_frames.append(frame)
+                    frames_since_partial += 1
+                    if on_partial_audio and frames_since_partial >= partial_interval_frames:
+                        frames_since_partial = 0
+                        try:
+                            on_partial_audio(np.concatenate(speech_frames))
+                        except Exception:
+                            pass
+                    if len(speech_frames) >= max_total_frames:
+                        break
+        except Exception as exc:
+            raise AudioUnavailableError(f"Push-to-talk capture failed: {exc}") from exc
+        finally:
+            self._capture_lock.release()
+
+        if len(speech_frames) < min_speech_frames:
+            return None
         return np.concatenate(speech_frames).astype(np.float32)
 
     def play_audio(

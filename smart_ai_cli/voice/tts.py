@@ -173,6 +173,20 @@ class SystemTTSFallback:
 
     def __init__(self) -> None:
         self._voices_cache: Optional[List[SystemVoiceInfo]] = None
+        self._active_proc: Optional[subprocess.Popen] = None
+
+    def stop(self) -> None:
+        proc = self._active_proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        self._active_proc = None
 
     def get_installed_voices(self, refresh: bool = False) -> List[SystemVoiceInfo]:
         if self._voices_cache is not None and not refresh:
@@ -239,15 +253,24 @@ class SystemTTSFallback:
                 f"$s.Rate = {rate}; "
                 "$s.Speak($env:SMARTAI_TTS_TEXT)"
             )
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
                 env=env,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=60,
             )
-            if proc.returncode != 0:
-                raise TTSUnavailableError(f"System TTS failed: {proc.stderr.strip()}")
+            self._active_proc = proc
+            try:
+                _, stderr = proc.communicate(timeout=60)
+            except subprocess.TimeoutExpired:
+                self.stop()
+                raise TTSUnavailableError("System TTS timed out.")
+            finally:
+                if self._active_proc is proc:
+                    self._active_proc = None
+            if proc.returncode not in (0, -15, 1):
+                raise TTSUnavailableError(f"System TTS failed: {(stderr or '').strip()}")
         else:
             raise TTSUnavailableError(f"System TTS fallback not supported for '{norm_lang}' on platform {sys.platform}.")
 
@@ -269,6 +292,11 @@ class TTSManager:
         self.system = SystemTTSFallback()
         self.active_engine: str = "uninitialized"
         self.mithi_error: Optional[str] = None
+        self.last_text: str = ""
+        self.last_lang: str = "en"
+
+    def stop(self) -> None:
+        self.system.stop()
 
     def initialize(self) -> TTSStatus:
         """Initializes the configured TTS engine and inspects system fallback voices."""
@@ -327,6 +355,8 @@ class TTSManager:
         chosen_voice = voice or self.voice
         chosen_speed = speed if speed is not None else self.speed
 
+        self.last_text = text
+        self.last_lang = lang
         if self.active_engine == "mithi":
             try:
                 return self.mithi.synthesize(text, lang=lang, voice=chosen_voice, speed=chosen_speed)

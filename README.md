@@ -12,6 +12,9 @@ Smart AI Gateway gives developers one consistent interface for working with mult
 - **Usage and cost visibility:** Record request usage, latency, routing decisions, and cost estimates when rate data is available.
 - **Reliability controls:** Apply bounded retries and configured fallback behavior for eligible provider failures.
 - **Agentic CLI:** Interact with the gateway and run development tasks from a terminal, including supported file creation and editing workflows.
+- **Native CLI Voice Agent (Shruti / Cactus Whistle):** Speak directly in the terminal in English, Hindi (Devanagari), or Hinglish using the local 29.5 MB quantized `shruti.cact` model on the native Cactus Whistle runtime, with local Windows SAPI TTS responses, continuous VAD listening, and push-to-talk (`/voice`).
+- **Browser Dashboard Voice & Cold-Start Resilience:** Browser-native `SpeechRecognition` / `SpeechSynthesis` (`en-IN` / `hi-IN`) with speech speed control, privacy disclosures, and bounded exponential backoff for Render Free cold starts while preserving unsent drafts.
+- **Transient 503 & Fallback Resilience:** Bounded retry and fallback handling for transient upstream 503 responses.
 - **Traceability:** Keep request and routing records to help inspect how a request was handled.
 
 > Actual provider and model availability depends on your configuration, API credentials, provider limits, and the current implementation. Cost figures are estimates where provider usage or rate-card data requires estimation.
@@ -87,6 +90,12 @@ The installed package should include the `smart_ai_cli` module and its module la
 
 ### 4. Launch Smart AI CLI
 
+If you are running from a local virtual environment in Windows PowerShell, activate it first:
+
+```powershell
+(Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned) ; (& d:\agy\gateai\smart-ai-gateway\.venv\Scripts\Activate.ps1)
+```
+
 Display available commands:
 
 ```powershell
@@ -154,7 +163,26 @@ python -m smart_ai_cli cost
 python -m smart_ai_cli route
 python -m smart_ai_cli benchmark
 python -m smart_ai_cli config
+python -m smart_ai_cli voice
 ```
+
+#### Native CLI Voice Agent (`/voice`)
+
+To enable local terminal voice mode (optional dependencies, not required for Render Free or text-only CLI):
+
+```powershell
+python -m pip install cactus-compute sounddevice numpy
+```
+
+Inside `python -m smart_ai_cli chat` (or via `python -m smart_ai_cli voice`):
+
+- `/voice` — Start the native CLI voice agent (downloads & caches `shruti.cact` ~29.5 MB on first run)
+- `/voice stop` — Stop the active voice session and release microphone/audio resources
+- `/voice status` — Show voice engine, Shruti model, microphone, TTS, and language status
+- `/voice language <english|hindi|hinglish|auto>` — Switch recognition language
+- `/voice push` / `/voice continuous` — Switch between push-to-talk and continuous VAD listening
+- `/voice mute` / `/voice unmute` — Mute or unmute spoken AI responses
+- `/voice replay` — Replay the last AI response
 
 Use `python -m smart_ai_cli --help` to see the commands and options available in your installed version.
 

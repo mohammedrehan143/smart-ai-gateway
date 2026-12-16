@@ -84,70 +84,26 @@ def test_no_large_speech_models_loaded_in_backend():
         assert forbidden not in sys.modules
 
 
-def test_cli_voice_opens_browser_without_api_key_and_stops_cleanly(capsys):
-    mock_client = MagicMock()
-    mock_client.base_url = "https://smart-ai-gateway.onrender.com"
-    mock_client.api_key = "super-secret-api-key"
-    mock_client.create_voice_session.return_value = {
-        "session_id": "sess_123456",
-        "status": "pending_browser",
-        "active": True,
-        "language": "en",
-    }
-    mock_client.stop_voice_session.return_value = {
-        "session_id": "sess_123456",
-        "status": "stopped",
-        "active": False,
-        "language": "en",
-    }
-    mock_client.get_voice_session.return_value = {
-        "session_id": "sess_123456",
-        "status": "active",
-        "active": True,
-        "language": "hi",
-    }
+def test_cli_voice_native_commands_do_not_redirect_to_browser(capsys):
+    state = VoiceState(language="auto")
 
-    opened_urls = []
-    state = VoiceState(language="en")
+    handle_voice_command("/voice language hinglish", state=state)
+    assert state.language == "hinglish"
 
-    handle_voice_command(
-        "/voice",
-        state=state,
-        client=mock_client,
-        browser_opener=lambda url: opened_urls.append(url) or True,
-    )
-    out = capsys.readouterr().out
-    assert len(opened_urls) == 1
-    assert "voice=1" in opened_urls[0]
-    assert "voice_session=sess_123456" in opened_urls[0]
-    assert "super-secret-api-key" not in opened_urls[0]
-    assert "Confirm microphone activation in the browser" in out
+    handle_voice_command("/voice push", state=state)
+    assert state.capture_mode == "push"
 
-    # Language switch syncs to session
-    handle_voice_command("/voice language hindi", state=state, client=mock_client)
-    assert state.language == "hi"
-    mock_client.update_voice_session_language.assert_called_with("sess_123456", "hi")
+    handle_voice_command("/voice continuous", state=state)
+    assert state.capture_mode == "continuous"
 
-    # Status
-    handle_voice_command("/voice status", state=state, client=mock_client)
+    handle_voice_command("/voice status", state=state)
     status_out = capsys.readouterr().out
-    assert "Session State:" in status_out
-    assert "Hindi" in status_out
+    assert "Voice Status:" in status_out
+    assert "Shruti / Cactus Whistle" in status_out
 
-    # Stop
-    handle_voice_command("/voice stop", state=state, client=mock_client)
+    handle_voice_command("/voice stop", state=state)
     stop_out = capsys.readouterr().out
-    assert state.active is False
-    assert state.status == "stopped"
-    assert "stopped via secure session control" in stop_out
-
-
-def test_cli_voice_stop_instructs_browser_when_uncontrollable(capsys):
-    state = VoiceState(language="en", active=False, session_id="")
-    handle_voice_command("/voice stop", state=state, client=None)
-    out = capsys.readouterr().out
-    assert "browser" in out.lower()
-    assert "stop" in out.lower()
+    assert "not active" in stop_out.lower()
 
 
 def test_frontend_voice_assets_have_render_free_guards():
