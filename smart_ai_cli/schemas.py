@@ -18,6 +18,17 @@ class GatewayConfig(BaseModel):
     timeout_seconds: float = Field(default=120.0, gt=0.0)
     stream_output: bool = Field(default=True)
 
+    # Voice configuration (optional feature; sensible defaults)
+    voice_stt_engine: Literal["faster-whisper"] = Field(default="faster-whisper")
+    voice_stt_model_size: str = Field(default="base", description="faster-whisper model size: tiny, base, small, medium, large-v3")
+    voice_language: Literal["en", "hi", "auto"] = Field(default="en")
+    voice_tts_engine: Literal["mithi", "system", "auto"] = Field(default="auto")
+    voice_tts_voice: str = Field(default="charvi", description="Mithi voice name or system voice name")
+    voice_speech_speed: float = Field(default=1.0, ge=0.5, le=2.0)
+    voice_input_device: Optional[int | str] = Field(default=None, description="Audio input device index or name")
+    voice_sample_rate: int = Field(default=16000, ge=8000, le=48000)
+    voice_vad_sensitivity: float = Field(default=0.5, ge=0.0, le=1.0)
+
 
 class PricingInfo(BaseModel):
     input_rate_per_million: float = 0.0

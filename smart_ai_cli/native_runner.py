@@ -47,7 +47,7 @@ def execute_native_prompt(
     client: Optional[GatewayClient] = None,
     intelligence_mode: Optional[str] = None,
     skip_analysis_banner: bool = False,
-) -> None:
+) -> Optional[str]:
     """Executes a user prompt in normal, auto, or orchestrate mode using the existing gateway backend."""
     cfg = default_config_manager.load_config()
     raw_mode = mode if mode is not None else (getattr(cfg, "execution_mode", "normal") or "normal")
@@ -94,7 +94,7 @@ def execute_native_prompt(
                 reason=routing.get("reason", ""),
                 provider=resp.get("provider", "unknown"),
             )
-            return
+            return content
 
         # ORCHESTRATE MODE
         if selected_mode != "auto" and not skip_analysis_banner:
@@ -166,6 +166,7 @@ def execute_native_prompt(
         console.print(
             f"[bold cyan][SMART AI][/] Your saved intelligence preference remains: [bold green]{saved_intelligence.upper()}[/]"
         )
+        return str(wf.get("final_output") or "")
 
     except AuthenticationError as exc:
         print_error(str(exc), hint="Run 'smartai login' to configure your gateway API key.")

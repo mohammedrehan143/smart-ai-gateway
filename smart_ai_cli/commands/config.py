@@ -52,6 +52,14 @@ def config_cmd(
             "default_temperature": cfg.default_temperature,
             "timeout_seconds": f"{cfg.timeout_seconds}s",
             "stream_output": cfg.stream_output,
+            "voice_stt_engine": cfg.voice_stt_engine,
+            "voice_stt_model_size": cfg.voice_stt_model_size,
+            "voice_language": cfg.voice_language,
+            "voice_tts_engine": cfg.voice_tts_engine,
+            "voice_tts_voice": cfg.voice_tts_voice,
+            "voice_speech_speed": cfg.voice_speech_speed,
+            "voice_sample_rate": cfg.voice_sample_rate,
+            "voice_vad_sensitivity": cfg.voice_vad_sensitivity,
         },
         border_style="cyan",
     )
@@ -60,8 +68,17 @@ def config_cmd(
 def _set_config_value(key: str, value: str) -> None:
     try:
         # Cast value according to target schema type
-        if key in ("default_temperature", "timeout_seconds"):
+        if key in ("default_temperature", "timeout_seconds", "voice_speech_speed", "voice_vad_sensitivity"):
             parsed_val: Any = float(value)
+        elif key == "voice_sample_rate":
+            parsed_val = int(value)
+        elif key == "voice_input_device":
+            if value.lower() in ("none", "default", ""):
+                parsed_val = None
+            elif value.isdigit():
+                parsed_val = int(value)
+            else:
+                parsed_val = value
         elif key == "stream_output":
             parsed_val = value.lower() in ("true", "1", "yes")
         elif key == "execution_mode":

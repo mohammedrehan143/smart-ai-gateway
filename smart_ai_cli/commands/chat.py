@@ -208,6 +208,18 @@ def chat_cmd(
 
     agent_runner = AutonomousAgentRunner(client=client)
 
+    from smart_ai_cli.voice.session import VoiceState, handle_voice_command
+
+    voice_state = VoiceState(
+        language=getattr(cfg, "voice_language", "en"),
+        execution_mode=active_execution_mode,
+        intelligence_mode=active_mode,
+        policy=active_policy,
+        temperature=active_temp,
+        use_stream=use_stream,
+    )
+    voice_session = None
+
     while True:
         try:
             user_input = ChatPrompt.ask(f"\n{CHAT_INDENT}[bold cyan]❯[/bold cyan]").strip()
@@ -337,6 +349,21 @@ def chat_cmd(
                     f"{CHAT_INDENT}[bold yellow]▲[/bold yellow] Usage: /policy <adaptive | always_cheap | always_strong | cost_optimized | balanced | quality_first | performance_optimized>"
                 )
             continue
+        elif user_input == "/voice" or user_input.startswith("/voice "):
+            voice_state.execution_mode = active_execution_mode
+            voice_state.intelligence_mode = active_mode
+            voice_state.policy = active_policy
+            voice_state.temperature = active_temp
+            voice_state.use_stream = use_stream
+            voice_session = handle_voice_command(
+                user_input,
+                state=voice_state,
+                client=client,
+                agent_runner=agent_runner,
+                conversation=conversation,
+                session=voice_session,
+            )
+            continue
         elif user_input == "/help":
             console.print(
                 f"{CHAT_INDENT}[bold cyan]Available chat session commands:[/]\n"
@@ -344,6 +371,7 @@ def chat_cmd(
                 f"{CHAT_INDENT}  /reset, /clear    - Clear conversation history and reset mode to Auto\n"
                 f"{CHAT_INDENT}  /mode [name]      - Select execution mode (normal, auto, orchestrate)\n"
                 f"{CHAT_INDENT}  /intelligence [m] - Select model intelligence (auto, fast, balanced, strong, expert)\n"
+                f"{CHAT_INDENT}  /voice [cmd]      - Start or control voice mode (/voice help for commands)\n"
                 f"{CHAT_INDENT}  /status           - Show active execution mode, intelligence, and policy\n"
                 f"{CHAT_INDENT}  /policy <name>    - Change policy (adaptive, always_cheap, always_strong)\n"
                 f"{CHAT_INDENT}  /do <task>        - Run autonomous task (create/edit files, run commands)\n"

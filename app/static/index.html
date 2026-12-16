@@ -1257,6 +1257,23 @@
 
         <!-- ChatGPT Floating Input Capsule -->
         <div class="chat-input-wrapper">
+            <div id="voice-controls-bar" style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px; padding:4px 10px; border-radius:10px; background:rgba(255,255,255,0.03); border:1px solid var(--border-subtle); font-size:0.75rem;">
+                <div style="display:flex; align-items:center; gap:8px;">
+                    <span id="voice-state-pill" aria-live="polite" style="padding:2px 8px; border-radius:12px; background:rgba(148,163,184,0.15); color:var(--text-secondary); font-weight:600;">⚪ Voice Idle</span>
+                    <span id="voice-live-transcript" style="color:var(--text-muted); max-width:340px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"></span>
+                </div>
+                <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                    <select id="voice-lang-select" aria-label="Voice language" onchange="setVoiceLanguage(this.value)" style="background:rgba(255,255,255,0.05); color:var(--text-primary); border:1px solid var(--border-subtle); border-radius:6px; padding:2px 6px; font-size:0.74rem;">
+                        <option value="en">English (en)</option>
+                        <option value="hi">हिन्दी (hi)</option>
+                    </select>
+                    <select id="voice-speaker-select" aria-label="Voice speaker" onchange="setVoiceSpeaker(this.value)" style="background:rgba(255,255,255,0.05); color:var(--text-primary); border:1px solid var(--border-subtle); border-radius:6px; padding:2px 6px; font-size:0.74rem; max-width:150px;">
+                        <option value="">Default Voice</option>
+                    </select>
+                    <button id="voice-mute-btn" type="button" class="btn-icon" onclick="toggleTtsMode()" title="Mute/Unmute spoken responses" aria-label="Mute or unmute voice output" style="font-size:0.74rem; width:auto; padding:2px 8px;">🔊 Unmuted</button>
+                    <button id="voice-stop-btn" type="button" class="btn-icon" onclick="stopVoiceSession()" title="Stop voice listening and speaking" aria-label="Stop voice" style="font-size:0.74rem; width:auto; padding:2px 8px; color:#fca5a5;">⏹ Stop</button>
+                </div>
+            </div>
             <div id="voice-status-banner" aria-live="polite" style="font-size: 0.75rem; color: #fca5a5; text-align: center; min-height: 18px; margin-bottom: 4px;"></div>
             <div class="input-capsule">
                 <button id="voice-mic-btn" type="button" class="btn-icon" onclick="toggleVoiceInput()" title="Voice prompt input" aria-label="Voice prompt input" aria-pressed="false" style="margin-right: 6px;">🎙️</button>
@@ -2004,6 +2021,9 @@
             btnSubmit.disabled = true;
             btnSubmit.innerHTML = '<span class="spinner"></span>';
             isStreaming = true;
+            if (window.SmartAIVoice) {
+                window.SmartAIVoice.setState('processing');
+            }
 
             const slot = createAssistantMessageSlot();
             conversationMessages.push({ role: 'user', content: text });
@@ -2140,6 +2160,23 @@
 
                 // Add to sidebar session history
                 addToSidebarHistory(text);
+
+                // Spoken response playback via dashboard TTS
+                if (window.SmartAIVoice && window.SmartAIVoice.isTtsEnabled() && fullReply) {
+                    const banner = document.getElementById('voice-status-banner');
+                    window.SmartAIVoice.speak(fullReply, currentLanguage, {
+                        onUnavailable: (msg) => {
+                            if (banner) banner.textContent = msg;
+                        },
+                        onEnd: () => {
+                            if (window.SmartAIVoice && window.SmartAIVoice.isContinuous()) {
+                                startContinuousVoiceTurn();
+                            }
+                        }
+                    });
+                } else if (window.SmartAIVoice) {
+                    window.SmartAIVoice.setState('idle');
+                }
 
             } catch (err) {
                 console.error("Execution error:", err);
@@ -3134,6 +3171,60 @@
         function setLanguage(lang) {
             currentLanguage = lang || 'en';
             localStorage.setItem('smartai_language', currentLanguage);
+            const voiceLangSel = document.getElementById('voice-lang-select');
+            if (voiceLangSel && (currentLanguage === 'en' || currentLanguage === 'hi')) {
+                voiceLangSel.value = currentLanguage;
+            }
+            populateVoiceList();
+        }
+
+        function setVoiceLanguage(lang) {
+            const norm = lang === 'hi' ? 'hi' : 'en';
+            setLanguage(norm);
+            const headerLangSel = document.getElementById('lang-select');
+            if (headerLangSel) headerLangSel.value = norm;
+        }
+
+        function setVoiceSpeaker(voiceURI) {
+            if (window.SmartAIVoice) {
+                window.SmartAIVoice.setSelectedVoice(voiceURI);
+            }
+        }
+
+        function populateVoiceList() {
+            const sel = document.getElementById('voice-speaker-select');
+            if (!sel || !window.SmartAIVoice) return;
+            const voices = window.SmartAIVoice.getVoicesForLanguage(currentLanguage);
+            sel.innerHTML = '';
+            if (!voices.length) {
+                const opt = document.createElement('option');
+                opt.value = '';
+                opt.textContent = currentLanguage === 'hi' ? 'No Hindi OS voice' : 'Default Voice';
+                sel.appendChild(opt);
+                return;
+            }
+            voices.forEach((v) => {
+                const opt = document.createElement('option');
+                opt.value = v.voiceURI;
+                opt.textContent = `${v.name} (${v.lang})`;
+                sel.appendChild(opt);
+            });
+            window.SmartAIVoice.setSelectedVoice(sel.value);
+        }
+
+        function updateVoiceStatePill(state) {
+            const pill = document.getElementById('voice-state-pill');
+            if (!pill) return;
+            const map = {
+                idle: { text: '⚪ Voice Idle', bg: 'rgba(148,163,184,0.15)', fg: 'var(--text-secondary)' },
+                listening: { text: '🔴 Listening...', bg: 'rgba(239,68,68,0.22)', fg: '#fca5a5' },
+                processing: { text: '⏳ Processing...', bg: 'rgba(245,158,11,0.22)', fg: '#fcd34d' },
+                speaking: { text: '🔊 Speaking...', bg: 'rgba(16,185,129,0.22)', fg: '#6ee7b7' },
+            };
+            const cfg = map[state] || map.idle;
+            pill.textContent = cfg.text;
+            pill.style.background = cfg.bg;
+            pill.style.color = cfg.fg;
         }
 
         function toggleLargeText() {
@@ -3144,19 +3235,41 @@
             if (!window.SmartAIVoice) return;
             const enabled = window.SmartAIVoice.toggleTts();
             const btn = document.getElementById('tts-toggle-btn');
+            const muteBtn = document.getElementById('voice-mute-btn');
             if (btn) {
                 btn.textContent = enabled ? '🔊' : '🔇';
                 btn.setAttribute('aria-pressed', String(enabled));
             }
+            if (muteBtn) {
+                muteBtn.textContent = enabled ? '🔊 Unmuted' : '🔇 Muted';
+                muteBtn.setAttribute('aria-pressed', String(!enabled));
+            }
         }
 
-        function toggleVoiceInput() {
+        function stopVoiceSession() {
             const banner = document.getElementById('voice-status-banner');
+            const live = document.getElementById('voice-live-transcript');
+            const btn = document.getElementById('voice-mic-btn');
+            if (window.SmartAIVoice) {
+                window.SmartAIVoice.stopAll();
+            }
+            if (btn) {
+                btn.classList.remove('voice-recording');
+                btn.setAttribute('aria-pressed', 'false');
+            }
+            if (banner) banner.textContent = '';
+            if (live) live.textContent = '';
+        }
+
+        function startContinuousVoiceTurn() {
+            const banner = document.getElementById('voice-status-banner');
+            const live = document.getElementById('voice-live-transcript');
             const btn = document.getElementById('voice-mic-btn');
             if (!window.SmartAIVoice) {
                 if (banner) banner.textContent = 'Voice module unavailable. Please type your prompt.';
                 return;
             }
+            window.SmartAIVoice.setContinuous(true);
             window.SmartAIVoice.startListening({
                 langCode: currentLanguage,
                 onStateChange: (rec) => {
@@ -3164,13 +3277,19 @@
                         btn.classList.toggle('voice-recording', rec);
                         btn.setAttribute('aria-pressed', String(rec));
                     }
-                    if (banner) banner.textContent = rec ? '● Listening... Speak now (click mic to stop)' : '';
+                    if (banner) banner.textContent = rec ? '● Listening... Speak now (click Stop or Mic to stop)' : '';
                 },
-                onResult: (transcript) => {
+                onResult: (transcript, isFinal) => {
+                    if (live) live.textContent = (isFinal ? '✔ ' : '… ') + transcript;
                     const input = document.getElementById('user-prompt');
                     if (input) {
                         input.value = transcript;
                         autoResizeTextarea(input);
+                    }
+                },
+                onFinal: (finalText) => {
+                    if (finalText && !isStreaming) {
+                        sendChatMessage();
                     }
                 },
                 onError: (msg) => {
@@ -3178,6 +3297,34 @@
                 }
             });
         }
+
+        function toggleVoiceInput() {
+            if (!window.SmartAIVoice) return;
+            if (window.SmartAIVoice.isRecording()) {
+                stopVoiceSession();
+                return;
+            }
+            startContinuousVoiceTurn();
+        }
+
+        (function initVoiceControls() {
+            if (!window.SmartAIVoice) return;
+            window.SmartAIVoice.onState(updateVoiceStatePill);
+            const voiceLangSel = document.getElementById('voice-lang-select');
+            if (voiceLangSel && (currentLanguage === 'en' || currentLanguage === 'hi')) {
+                voiceLangSel.value = currentLanguage;
+            }
+            populateVoiceList();
+            if (window.speechSynthesis && 'onvoiceschanged' in window.speechSynthesis) {
+                window.speechSynthesis.onvoiceschanged = populateVoiceList;
+            }
+            // Sync initial TTS button state (enabled by default for voice mode)
+            const btn = document.getElementById('tts-toggle-btn');
+            if (btn) {
+                btn.textContent = window.SmartAIVoice.isTtsEnabled() ? '🔊' : '🔇';
+                btn.setAttribute('aria-pressed', String(window.SmartAIVoice.isTtsEnabled()));
+            }
+        })();
 
         function updateNetworkBadge() {
             const badge = document.getElementById('net-status-badge');
