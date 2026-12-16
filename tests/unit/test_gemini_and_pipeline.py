@@ -153,3 +153,126 @@ async def test_gemini_default_model_resolution_when_omitted():
         assert seen_models == ["gemini-2.5-pro"]
     finally:
         await pm.aclose()
+
+
+def test_configurable_timeout_defaults():
+    from app.core.config import settings
+
+    assert settings.REQUEST_TIMEOUT_SECONDS == 60.0
+    assert settings.COMPLEX_REQUEST_TIMEOUT_SECONDS == 120.0
+    assert settings.ORCHESTRATION_TIMEOUT_SECONDS == 180.0
+    assert settings.HEALTH_CHECK_TIMEOUT_SECONDS == 10.0
+    assert settings.get_provider_timeout("google") == 60.0
+    assert settings.get_provider_timeout("google", is_complex=True) == 120.0
+
+
+@pytest.mark.asyncio
+async def test_google_timeout_retry_and_non_retryable_errors():
+    from app.core.errors import InvalidRequestError, RequestTimeoutError
+
+    # 1. HTTP 408 timeout -> retried and recovers on 2nd attempt
+    attempts = {"count": 0}
+
+    async def timeout_then_ok(request: httpx.Request) -> httpx.Response:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            return httpx.Response(408, json={"error": {"message": "Request timeout"}})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "Recovered from 408"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 4, "total_tokens": 9},
+            },
+        )
+
+    pm = ProviderManager()
+    pm._client = httpx.AsyncClient(transport=httpx.MockTransport(timeout_then_ok))
+    try:
+        res = await pm.execute(
+            provider="google",
+            api_key="AIzaSyTest",
+            model_id="gemini-2.5-flash",
+            messages=[{"role": "user", "content": "hi"}],
+            max_attempts=2,
+        )
+        assert res.content == "Recovered from 408"
+        assert attempts["count"] == 2
+    finally:
+        await pm.aclose()
+
+    # 2. HTTP 404 invalid model -> NOT retried
+    bad_attempts = {"count": 0}
+
+    async def invalid_model_handler(request: httpx.Request) -> httpx.Response:
+        bad_attempts["count"] += 1
+        return httpx.Response(404, json={"error": {"message": "Model not found"}})
+
+    pm2 = ProviderManager()
+    pm2._client = httpx.AsyncClient(transport=httpx.MockTransport(invalid_model_handler))
+    try:
+        with pytest.raises(InvalidRequestError):
+            await pm2.execute(
+                provider="google",
+                api_key="AIzaSyTest",
+                model_id="gemini-nonexistent",
+                messages=[{"role": "user", "content": "hi"}],
+                max_attempts=3,
+            )
+        assert bad_attempts["count"] == 1
+    finally:
+        await pm2.aclose()
+
+    # 3. httpx.ReadTimeout -> raises RequestTimeoutError after retries
+    rt_attempts = {"count": 0}
+
+    async def read_timeout_handler(request: httpx.Request) -> httpx.Response:
+        rt_attempts["count"] += 1
+        raise httpx.ReadTimeout("Simulated read timeout")
+
+    pm3 = ProviderManager()
+    pm3._client = httpx.AsyncClient(transport=httpx.MockTransport(read_timeout_handler))
+    try:
+        with pytest.raises(RequestTimeoutError, match="timed out"):
+            await pm3.execute(
+                provider="google",
+                api_key="AIzaSyTest",
+                model_id="gemini-2.5-pro",
+                messages=[{"role": "user", "content": "long prompt"}],
+                timeout_seconds=0.5,
+                max_attempts=2,
+            )
+        assert rt_attempts["count"] == 2
+    finally:
+        await pm3.aclose()
+
+
+@pytest.mark.asyncio
+async def test_google_streaming_and_partial_output_on_interruption():
+    class PartialStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'data: {"choices":[{"delta":{"content":"Hello "}}]}\n\n'
+            yield b'data: {"choices":[{"delta":{"content":"Gemini"}}]}\n\n'
+            raise httpx.ReadTimeout("Stream read timeout after partial output")
+
+    async def stream_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=PartialStream(), headers={"content-type": "text/event-stream"})
+
+    pm = ProviderManager()
+    pm._client = httpx.AsyncClient(transport=httpx.MockTransport(stream_handler))
+    chunks = []
+    try:
+        async for ch in pm.stream_execute(
+            provider="google",
+            api_key="AIzaSyTest",
+            model_id="gemini-2.5-flash",
+            messages=[{"role": "user", "content": "hi"}],
+        ):
+            text = ch.get("choices", [{}])[0].get("delta", {}).get("content", "")
+            if text:
+                chunks.append(text)
+    finally:
+        await pm.aclose()
+
+    combined = "".join(chunks)
+    assert "Hello Gemini" in combined
+    assert "partial output preserved" in combined

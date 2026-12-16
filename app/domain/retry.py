@@ -9,7 +9,7 @@ from app.core.errors import GatewayError
 
 
 def is_retryable_error(error: Exception) -> bool:
-    """Determine if an exception is transient and safe to retry."""
+    """Determine if an exception is transient (network, 408, 429, 5xx, timeout) and safe to retry."""
     if isinstance(error, GatewayError):
         return error.retryable
     return False

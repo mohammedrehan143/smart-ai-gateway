@@ -127,7 +127,7 @@ class GatewayClient:
         """Checks container liveness."""
         url = f"{self.base_url}/health/live"
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with httpx.Client(timeout=min(self.timeout, 10.0)) as client:
                 resp = client.get(url, headers=self._headers())
                 self._handle_response_error(resp)
                 return resp.json()
@@ -140,7 +140,7 @@ class GatewayClient:
         """Checks database readiness."""
         url = f"{self.base_url}/health/ready"
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with httpx.Client(timeout=min(self.timeout, 10.0)) as client:
                 resp = client.get(url, headers=self._headers())
                 self._handle_response_error(resp)
                 return resp.json()
@@ -400,7 +400,7 @@ class GatewayClient:
     def _orch_request(self, method: str, path: str, json_body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         url = f"{self.base_url}/api/v1/orchestration{path}"
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with httpx.Client(timeout=max(self.timeout, 180.0)) as client:
                 resp = client.request(method, url, headers=self._headers(), json=json_body)
                 self._handle_response_error(resp)
                 return resp.json()

@@ -15,7 +15,7 @@ class GatewayConfig(BaseModel):
         description="CLI execution mode: normal, auto, orchestrate",
     )
     default_temperature: float = Field(default=0.2, ge=0.0, le=2.0)
-    timeout_seconds: float = Field(default=30.0, gt=0.0)
+    timeout_seconds: float = Field(default=120.0, gt=0.0)
     stream_output: bool = Field(default=True)
 
 

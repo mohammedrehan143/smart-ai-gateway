@@ -81,11 +81,16 @@ class ProviderManager:
         self.default_timeout_s = default_timeout_s
         self._client: Optional[httpx.AsyncClient] = None
 
+    @staticmethod
+    def _build_httpx_timeout(timeout_s: float) -> httpx.Timeout:
+        """Builds granular httpx.Timeout with fast connect handshake and full generation read budget."""
+        return httpx.Timeout(timeout_s, connect=min(10.0, timeout_s))
+
     def _get_http_client(self, timeout: Optional[float] = None) -> httpx.AsyncClient:
         """Returns or creates a pooled AsyncClient with connection reuse and keep-alive."""
         if self._client is None or self._client.is_closed:
             self._client = httpx.AsyncClient(
-                timeout=timeout or self.default_timeout_s,
+                timeout=self._build_httpx_timeout(timeout or self.default_timeout_s),
                 limits=httpx.Limits(max_keepalive_connections=20, max_connections=100, keepalive_expiry=60.0),
             )
         return self._client
@@ -169,6 +174,8 @@ class ProviderManager:
 
         if status in (401, 403):
             raise ProviderAuthError(f"Authentication failed for {provider}: {err_text}")
+        elif status == 408:
+            raise RequestTimeoutError(f"Request to {provider} timed out (408): {err_text}")
         elif status == 429:
             retry_after = response.headers.get("Retry-After")
             retry_s = 2.0
@@ -192,6 +199,7 @@ class ProviderManager:
         model_id: Optional[str] = None,
         base_url: Optional[str] = None,
         agent_type: Optional[str] = None,
+        timeout_seconds: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Runs a minimal connectivity and credential verification probe."""
         start = time.time()
@@ -205,6 +213,7 @@ class ProviderManager:
             }
 
         test_messages = [{"role": "user", "content": "Ping"}]
+        probe_timeout = timeout_seconds or settings.get_provider_timeout(provider)
         try:
             res = await self.execute(
                 provider=provider,
@@ -214,7 +223,7 @@ class ProviderManager:
                 temperature=0.0,
                 max_tokens=5,
                 base_url=base_url,
-                timeout_seconds=15.0,
+                timeout_seconds=probe_timeout,
             )
             elapsed_ms = int((time.time() - start) * 1000)
             return {
@@ -248,8 +257,10 @@ class ProviderManager:
         """Executes a real prompt completion with exponential backoff and circuit breaker tracking."""
         p = provider.lower().strip()
         model_id = resolve_provider_model_id(p, model_id)
+        eff_timeout = timeout_seconds or settings.get_provider_timeout(p)
         attempts_limit = max_attempts or getattr(settings, "MAX_PROVIDER_ATTEMPTS", 3)
         last_exception: Optional[Exception] = None
+        req_start = time.time()
 
         for attempt in range(1, attempts_limit + 1):
             try:
@@ -261,25 +272,40 @@ class ProviderManager:
                     temperature=temperature,
                     max_tokens=max_tokens,
                     base_url=base_url,
-                    timeout_seconds=timeout_seconds,
+                    timeout_seconds=eff_timeout,
                     reasoning_effort=reasoning_effort,
                     tools=tools,
                 )
                 default_circuit_registry.record_outcome(model_id, success=True)
+                logger.info(
+                    f"[PROVIDER_DIAG] provider={p} model={model_id} start_ts={req_start:.3f} "
+                    f"duration_ms={int((time.time() - req_start) * 1000)} timeout_s={eff_timeout} "
+                    f"attempts={attempt} http_status=200 failure_category=none"
+                )
                 return resp
             except Exception as exc:
                 last_exception = exc
                 is_retryable = is_retryable_error(exc) or isinstance(exc, (httpx.TimeoutException, httpx.RequestError))
                 if not is_retryable or attempt >= attempts_limit:
                     default_circuit_registry.record_outcome(model_id, success=False, error=exc)
+                    logger.warning(
+                        f"[PROVIDER_DIAG] provider={p} model={model_id} start_ts={req_start:.3f} "
+                        f"duration_ms={int((time.time() - req_start) * 1000)} timeout_s={eff_timeout} "
+                        f"attempts={attempt} http_status={getattr(exc, 'status_code', 'err')} "
+                        f"failure_category={getattr(exc, 'error_type', type(exc).__name__)}"
+                    )
                     raise exc
 
                 retry_after_s = getattr(exc, "retry_after_s", None)
                 backoff_delay = calculate_backoff(
-                    attempt, retry_after_s=retry_s if (retry_s := retry_after_s) else None
+                    attempt,
+                    base_delay_s=0.5,
+                    max_delay_s=8.0,
+                    jitter=True,
+                    retry_after_s=retry_s if (retry_s := retry_after_s) else None,
                 )
                 logger.warning(
-                    f"Provider execution attempt {attempt} for {p}:{model_id} failed ({exc}). Retrying in {backoff_delay:.2f}s..."
+                    f"Provider execution attempt {attempt} for {p}:{model_id} failed ({type(exc).__name__}). Retrying in {backoff_delay:.2f}s..."
                 )
                 await asyncio.sleep(backoff_delay)
 
@@ -382,8 +408,9 @@ class ProviderManager:
                 payload["temperature"] = temperature
 
         client = self._get_http_client(timeout)
+        req_timeout = self._build_httpx_timeout(timeout)
         try:
-            response = await client.post(url, json=payload, headers=headers, timeout=timeout)
+            response = await client.post(url, json=payload, headers=headers, timeout=req_timeout)
             if response.status_code == 400:
                 err_lower = response.text.lower()
                 retried_400 = False
@@ -401,7 +428,7 @@ class ProviderManager:
                         payload["max_tokens"] = max_tokens
                         retried_400 = True
                 if retried_400:
-                    response = await client.post(url, json=payload, headers=headers, timeout=timeout)
+                    response = await client.post(url, json=payload, headers=headers, timeout=req_timeout)
         except httpx.TimeoutException as te:
             raise RequestTimeoutError(f"Request to {provider} timed out after {timeout}s") from te
         except httpx.RequestError as re:
@@ -512,6 +539,7 @@ class ProviderManager:
         timeout_seconds: Optional[float] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         p = provider.lower().strip()
+        model_id = resolve_provider_model_id(p, model_id)
         if p == "mock":
             tokens = ["Mock ", "streaming ", "completion ", "for ", "model ", model_id]
             for tok in tokens:
@@ -522,7 +550,11 @@ class ProviderManager:
                 }
             return
 
-        timeout = timeout_seconds or self.default_timeout_s
+        timeout = timeout_seconds or settings.get_provider_timeout(p)
+        req_timeout = self._build_httpx_timeout(timeout)
+        req_start = time.time()
+        ttft_ms: Optional[int] = None
+        received_any_token = False
         resolved_base = self.resolve_base_url(p, base_url)
         url = f"{resolved_base}/chat/completions"
         headers = self._build_headers(p, api_key)
@@ -559,48 +591,83 @@ class ProviderManager:
 
         client = self._get_http_client(timeout)
         for attempt in range(2):
-            async with client.stream("POST", url, json=payload, headers=headers, timeout=timeout) as resp:
-                if not resp.is_success:
-                    await resp.aread()
-                    if attempt == 0 and resp.status_code == 400:
-                        err_lower = resp.text.lower()
-                        retried_400 = False
-                        if "reasoning_effort" in err_lower and "reasoning_effort" in payload:
-                            payload.pop("reasoning_effort", None)
-                            retried_400 = True
-                        if "max_completion_tokens" in err_lower or "max_tokens" in err_lower:
-                            if "max_tokens" in payload:
-                                payload.pop("max_tokens", None)
-                                payload["max_completion_tokens"] = max_tokens
+            try:
+                async with client.stream("POST", url, json=payload, headers=headers, timeout=req_timeout) as resp:
+                    if not resp.is_success:
+                        await resp.aread()
+                        if attempt == 0 and resp.status_code == 400:
+                            err_lower = resp.text.lower()
+                            retried_400 = False
+                            if "reasoning_effort" in err_lower and "reasoning_effort" in payload:
+                                payload.pop("reasoning_effort", None)
                                 retried_400 = True
-                            elif "max_completion_tokens" in payload:
-                                payload.pop("max_completion_tokens", None)
-                                payload["max_tokens"] = max_tokens
-                                retried_400 = True
-                        if retried_400:
+                            if "max_completion_tokens" in err_lower or "max_tokens" in err_lower:
+                                if "max_tokens" in payload:
+                                    payload.pop("max_tokens", None)
+                                    payload["max_completion_tokens"] = max_tokens
+                                    retried_400 = True
+                                elif "max_completion_tokens" in payload:
+                                    payload.pop("max_completion_tokens", None)
+                                    payload["max_tokens"] = max_tokens
+                                    retried_400 = True
+                            if retried_400:
+                                continue
+                        self._handle_error_response(resp, p)
+                    async for line in resp.aiter_lines():
+                        if not line or not line.strip():
                             continue
-                    self._handle_error_response(resp, p)
-                async for line in resp.aiter_lines():
-                    if not line or not line.strip():
-                        continue
-                    line_str = line.strip()
-                    if line_str.startswith("data: "):
-                        raw_data = line_str[6:].strip()
-                        if raw_data == "[DONE]":
-                            break
-                        try:
-                            chunk = json.loads(raw_data)
-                            choices = chunk.get("choices", [])
-                            if choices:
-                                delta = choices[0].get("delta", {})
-                                if not delta.get("content") and (
-                                    delta.get("reasoning") or delta.get("reasoning_content")
-                                ):
-                                    continue
-                            yield chunk
-                        except json.JSONDecodeError:
-                            continue
-                break
+                        line_str = line.strip()
+                        if line_str.startswith("data: "):
+                            raw_data = line_str[6:].strip()
+                            if raw_data == "[DONE]":
+                                break
+                            try:
+                                chunk = json.loads(raw_data)
+                                choices = chunk.get("choices", [])
+                                if choices:
+                                    delta = choices[0].get("delta", {})
+                                    if not delta.get("content") and (
+                                        delta.get("reasoning") or delta.get("reasoning_content")
+                                    ):
+                                        continue
+                                    if delta.get("content") and ttft_ms is None:
+                                        ttft_ms = int((time.time() - req_start) * 1000)
+                                        received_any_token = True
+                                yield chunk
+                            except json.JSONDecodeError:
+                                continue
+                    logger.info(
+                        f"[STREAM_DIAG] provider={p} model={model_id} start_ts={req_start:.3f} "
+                        f"ttft_ms={ttft_ms} duration_ms={int((time.time() - req_start) * 1000)} "
+                        f"timeout_s={timeout} attempts={attempt + 1} http_status=200 failure_category=none"
+                    )
+                    break
+            except httpx.TimeoutException as te:
+                logger.warning(
+                    f"[STREAM_DIAG] provider={p} model={model_id} start_ts={req_start:.3f} "
+                    f"ttft_ms={ttft_ms} duration_ms={int((time.time() - req_start) * 1000)} "
+                    f"timeout_s={timeout} attempts={attempt + 1} http_status=408 failure_category=timeout"
+                )
+                if received_any_token:
+                    yield {
+                        "choices": [{"delta": {"content": "\n\n[Stream interrupted due to timeout; partial output preserved]"}, "index": 0, "finish_reason": "length"}],
+                        "model": model_id,
+                    }
+                    return
+                raise RequestTimeoutError(f"Request to {p} timed out after {timeout}s") from te
+            except httpx.RequestError as re_err:
+                logger.warning(
+                    f"[STREAM_DIAG] provider={p} model={model_id} start_ts={req_start:.3f} "
+                    f"ttft_ms={ttft_ms} duration_ms={int((time.time() - req_start) * 1000)} "
+                    f"timeout_s={timeout} attempts={attempt + 1} http_status=503 failure_category=network_error"
+                )
+                if received_any_token:
+                    yield {
+                        "choices": [{"delta": {"content": "\n\n[Stream interrupted due to network error; partial output preserved]"}, "index": 0, "finish_reason": "length"}],
+                        "model": model_id,
+                    }
+                    return
+                raise ProviderServerError(f"Network transport failure contacting {p}: {re_err}") from re_err
 
 
 # Global singleton instance

@@ -6,12 +6,14 @@ import asyncio
 import time
 from typing import Any, Dict, List, Optional
 
+from app.core.config import settings
 from app.core.cost import default_cost_calculator
 from app.core.logging import get_logger
 from app.domain.circuit_breaker import default_circuit_registry
 from app.domain.entities import ChatMessage, GenerationParameters, NormalizedCompletion
 from app.domain.evaluator import ResponseQualityEvaluator
 from app.domain.multilingual import build_multilingual_instruction
+from app.domain.retry import calculate_backoff, is_retryable_error
 from app.orchestration.agents import (
     OrchestrationAgentRegistry,
     RouterBridge,
@@ -343,16 +345,20 @@ class WorkflowExecutor:
                     ChatMessage(role="user", content=prompt_content),
                 ]
 
+                per_agent_timeout = min(
+                    max(task.timeout_s, agent.execution_timeout_s),
+                    settings.ORCHESTRATION_TIMEOUT_SECONDS,
+                )
                 try:
                     completion = await asyncio.wait_for(
                         self._invoke_agent_model(
                             agent=agent,
                             messages=messages,
                             model_alias=selection.model_alias,
-                            timeout_s=task.timeout_s,
+                            timeout_s=per_agent_timeout,
                             user_id=wf.user_id,
                         ),
-                        timeout=task.timeout_s + 2.0,
+                        timeout=per_agent_timeout + 2.0,
                     )
                     default_circuit_registry.record_outcome(selection.model_alias, success=True)
                     break
@@ -363,14 +369,18 @@ class WorkflowExecutor:
                     await self._log(
                         wf.workflow_id,
                         "TASK_ATTEMPT_FAILED",
-                        f"Attempt {attempt + 1} failed on {selection.model_alias}: {exc}",
+                        f"Attempt {attempt + 1} failed on {selection.model_alias} ({selection.provider}): {type(exc).__name__}",
                         task_id=task.task_id,
                         agent_id=agent.agent_id,
                         model_alias=selection.model_alias,
                         provider=selection.provider,
                     )
+                    is_transient = isinstance(exc, asyncio.TimeoutError) or is_retryable_error(exc)
+                    if not is_transient and attempt >= task.max_retries:
+                        break
                     if attempt < task.max_retries:
-                        await asyncio.sleep(0.05 * (2**attempt))
+                        delay = calculate_backoff(attempt + 1, base_delay_s=0.1, max_delay_s=2.0, jitter=True)
+                        await asyncio.sleep(delay)
 
             if not completion:
                 task.status = TaskStatus.FAILED

@@ -46,8 +46,30 @@ class Settings(BaseSettings):
     FALLBACK_MODEL_ALIAS: str = "mock-strong"
 
     # Execution & Protection Limits
-    REQUEST_TIMEOUT_SECONDS: float = 30.0
+    REQUEST_TIMEOUT_SECONDS: float = 60.0
+    COMPLEX_REQUEST_TIMEOUT_SECONDS: float = 120.0
+    ORCHESTRATION_TIMEOUT_SECONDS: float = 180.0
+    HEALTH_CHECK_TIMEOUT_SECONDS: float = 10.0
+    GOOGLE_TIMEOUT_SECONDS: float = 60.0
+    OPENAI_TIMEOUT_SECONDS: float = 60.0
+    GROQ_TIMEOUT_SECONDS: float = 60.0
+    ANTHROPIC_TIMEOUT_SECONDS: float = 60.0
     MAX_PROVIDER_ATTEMPTS: int = 3
+
+    def get_provider_timeout(self, provider: str, is_complex: bool = False) -> float:
+        """Returns configured timeout for a provider, respecting complex request minimum."""
+        p = (provider or "").lower().strip()
+        provider_map = {
+            "google": self.GOOGLE_TIMEOUT_SECONDS,
+            "gemini": self.GOOGLE_TIMEOUT_SECONDS,
+            "openai": self.OPENAI_TIMEOUT_SECONDS,
+            "groq": self.GROQ_TIMEOUT_SECONDS,
+            "anthropic": self.ANTHROPIC_TIMEOUT_SECONDS,
+        }
+        base = provider_map.get(p, self.REQUEST_TIMEOUT_SECONDS)
+        if is_complex:
+            return max(base, self.COMPLEX_REQUEST_TIMEOUT_SECONDS)
+        return base
     MAX_INPUT_TOKENS: int = 8192
     MAX_OUTPUT_TOKENS: int = 4096
     MAX_REQUEST_BODY_BYTES: int = 1_048_576  # 1 MB protection against DoS

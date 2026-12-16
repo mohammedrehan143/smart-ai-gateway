@@ -298,7 +298,13 @@ class ChatOrchestrator:
             )
 
         # 4. Multi-Model Collaboration or Sequential Candidate Execution
-        deadline = DeadlineTracker(settings.REQUEST_TIMEOUT_SECONDS)
+        is_complex_req = (
+            routing_decision.complexity in ("COMPLEX", "EXPERT")
+            or (req_mode or "").lower() in ("strong", "expert")
+            or request.routing.policy == "always_strong"
+        )
+        effective_deadline_s = settings.get_provider_timeout(provider_name, is_complex=is_complex_req)
+        deadline = DeadlineTracker(effective_deadline_s)
         total_attempt_number = 0
         completion: Optional[NormalizedCompletion] = None
         fallback_used = False
