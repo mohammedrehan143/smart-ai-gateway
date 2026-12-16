@@ -236,3 +236,181 @@ def test_router_bridge_propagates_intelligence_and_respects_budget_and_tools():
         budget_remaining_usd=0.01,
     )
     assert sel_low_budget.routing_decision.strategy == "cost_optimized"
+
+
+def test_orchestration_auto_activates_strong_and_preserves_saved_preference(monkeypatch, tmp_path):
+    """Covers:
+    1. FAST + NORMAL = FAST
+    2. BALANCED + NORMAL = BALANCED
+    3. FAST + ORCHESTRATE = STRONG (saved remains FAST)
+    4. BALANCED + ORCHESTRATE = STRONG (saved remains BALANCED)
+    5. FAST + AUTO + simple task = FAST
+    6. FAST + AUTO + complex task = STRONG (saved remains FAST)
+    7. Switching back to NORMAL after orchestration uses saved FAST again
+    """
+    cfg_mgr = ConfigManager(config_path=tmp_path / "config.json")
+    monkeypatch.setattr("smart_ai_cli.commands.chat.default_config_manager", cfg_mgr)
+    monkeypatch.setattr("smart_ai_cli.native_runner.default_config_manager", cfg_mgr)
+    monkeypatch.setattr(GatewayClient, "verify_auth", lambda self: True)
+    monkeypatch.setattr(GatewayClient, "set_session_mode", lambda self, mode, user_id=None: mode)
+
+    chat_calls = []
+    orch_calls = []
+
+    def mock_chat(self, messages, **kwargs):
+        chat_calls.append(kwargs)
+        return {
+            "model": "mock-cheap" if kwargs.get("mode") == "fast" else "mock-strong",
+            "provider": "mock",
+            "choices": [{"message": {"content": "ok"}}],
+            "usage": {"total_tokens": 10, "cost_estimate": 0.0001},
+            "routing": {"reason": "mock", "tier": "cheap", "policy": kwargs.get("policy", "adaptive")},
+            "latency_ms": 5,
+            "cached": False,
+        }
+
+    monkeypatch.setattr(GatewayClient, "chat", mock_chat)
+    monkeypatch.setattr(
+        GatewayClient,
+        "orchestrate_plan",
+        lambda self, obj, **kwargs: {
+            "workflow_id": "wf_auto_strong",
+            "tasks": [{"task_id": "t1", "name": "Plan", "agent_role": "planner"}],
+        },
+    )
+    monkeypatch.setattr(
+        GatewayClient,
+        "orchestrate_execute",
+        lambda self, obj, **kwargs: (
+            orch_calls.append(kwargs)
+            or {
+                "workflow_id": "wf_auto_strong",
+                "status": "COMPLETED",
+                "total_tokens": 80,
+                "total_cost_usd": 0.002,
+                "final_output": "Done.",
+            }
+        ),
+    )
+    monkeypatch.setattr(GatewayClient, "orchestrate_trace", lambda self, wf_id: {"tasks": [], "timeline": []})
+
+    prompts = iter([
+        # 1. FAST + NORMAL = FAST
+        "/mode normal",
+        "/intelligence fast",
+        "What is 2+2?",
+        # 2. BALANCED + NORMAL = BALANCED
+        "/intelligence balanced",
+        "Explain TCP.",
+        # 4. BALANCED + ORCHESTRATE = STRONG (saved remains BALANCED)
+        "/mode orchestrate",
+        "Analyze cache strategy",
+        # 3. FAST + ORCHESTRATE = STRONG (saved remains FAST)
+        "/intelligence fast",
+        "Design API schema",
+        # 5 & 6. FAST + AUTO + simple = FAST, FAST + AUTO + complex = STRONG
+        "/mode auto",
+        "What is DNS?",
+        "Build a full-stack application with authentication, database and frontend",
+        # 7. Switch back to NORMAL -> saved FAST still applies!
+        "/mode normal",
+        "What is HTTP 200?",
+        "/status",
+        "/exit",
+    ])
+    monkeypatch.setattr("smart_ai_cli.commands.chat.ChatPrompt.ask", lambda *a, **kw: next(prompts))
+
+    res = runner.invoke(app, ["chat", "--no-stream"])
+    assert res.exit_code == 0
+
+    # Chat calls:
+    # [0]: FAST + NORMAL -> fast
+    # [1]: BALANCED + NORMAL -> balanced
+    # [2]: FAST + AUTO (simple) -> fast
+    # [3]: FAST + NORMAL (after orchestration) -> fast
+    assert [c["mode"] for c in chat_calls] == ["fast", "balanced", "fast", "fast"]
+    assert [c["policy"] for c in chat_calls] == ["always_cheap", "adaptive", "always_cheap", "always_cheap"]
+
+    # Orchestrate calls:
+    # [0]: BALANCED + ORCHESTRATE -> strong
+    # [1]: FAST + ORCHESTRATE -> strong
+    # [2]: FAST + AUTO (complex) -> strong
+    assert [o["user_preference"] for o in orch_calls] == ["strong", "strong", "strong"]
+
+    # CLI feedback messages
+    assert "Activating STRONG intelligence..." in res.stdout
+    assert "Effective intelligence: STRONG" in res.stdout
+    assert "Workflow completed." in res.stdout
+    assert "Your saved intelligence preference remains: BALANCED" in res.stdout
+    assert "Your saved intelligence preference remains: FAST" in res.stdout
+    assert "Model Intelligence: FAST" in res.stdout
+
+
+def test_router_bridge_all_eligible_agents_receive_strong_and_fallback_works():
+    bridge = RouterBridge()
+    roles = [
+        AgentRole.PLANNER,
+        AgentRole.ANALYSIS,
+        AgentRole.CODING,
+        AgentRole.WRITER,
+        AgentRole.REVIEWER,
+        AgentRole.SUMMARIZER,
+    ]
+    first_selected = None
+    for role in roles:
+        agent = AgentDefinition(
+            agent_id=f"agent_{role.value}",
+            name=f"{role.value.title()} Agent",
+            role=role,
+            description=f"Handles {role.value}",
+            system_instructions="Execute carefully.",
+        )
+        task = WorkflowTask(
+            task_id=f"task_{role.value}",
+            name=f"Run {role.value}",
+            description=f"Perform {role.value} step",
+            agent_role=role,
+        )
+        sel = bridge.select_model_for_task(
+            task=task,
+            agent=agent,
+            user_id="test_user",
+            user_preference="strong",
+        )
+        assert sel.tier == "strong"
+        assert sel.routing_decision.selected_mode == "strong"
+        if first_selected is None:
+            first_selected = sel.model_alias
+
+    # Provider fallback when primary strong model is excluded
+    from dataclasses import replace
+
+    base_strong = bridge.router.registry.get_model(first_selected)
+    alt_strong = replace(base_strong, alias="alt-strong-fallback")
+    bridge.router.registry._models["alt-strong-fallback"] = alt_strong
+    try:
+        planner_agent = AgentDefinition(
+            agent_id="agent_planner",
+            name="Planner Agent",
+            role=AgentRole.PLANNER,
+            description="Plans workflows",
+            system_instructions="Plan carefully.",
+        )
+        planner_task = WorkflowTask(
+            task_id="task_plan",
+            name="Plan",
+            description="Plan architecture",
+            agent_role=AgentRole.PLANNER,
+        )
+        fallback_sel = bridge.select_model_for_task(
+            task=planner_task,
+            agent=planner_agent,
+            user_id="test_user",
+            user_preference="strong",
+            excluded_models=[first_selected],
+        )
+        assert fallback_sel.model_alias == "alt-strong-fallback"
+        assert "Adaptive fallback" in fallback_sel.reason
+    finally:
+        bridge.router.registry._models.pop("alt-strong-fallback", None)
+

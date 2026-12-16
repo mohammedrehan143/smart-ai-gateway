@@ -56,7 +56,7 @@ def execute_native_prompt(
         print_error(f"Invalid mode '{selected_mode}'. Must be one of: normal, auto, orchestrate.")
         raise typer.Exit(code=1)
 
-    resolved_intelligence = (intelligence_mode or getattr(cfg, "default_mode", "auto") or "auto").strip().lower()
+    saved_intelligence = (intelligence_mode or getattr(cfg, "default_mode", "auto") or "auto").strip().lower()
 
     gw = client or GatewayClient()
 
@@ -68,12 +68,14 @@ def execute_native_prompt(
         mode_label = "ORCHESTRATION" if effective_mode == "orchestrate" else "NORMAL"
         console.print(f"[bold cyan][SMART AI][/] Auto-mode selected: [bold]{mode_label}[/] ({classification.reason})")
 
+    effective_intelligence = "strong" if effective_mode == "orchestrate" else saved_intelligence
+
     try:
         if effective_mode == "normal":
             resp = gw.chat(
                 messages=[{"role": "user", "content": prompt}],
                 policy=cfg.default_policy,
-                mode=resolved_intelligence,
+                mode=effective_intelligence,
                 temperature=cfg.default_temperature,
             )
             choices = resp.get("choices", [])
@@ -98,6 +100,10 @@ def execute_native_prompt(
         if selected_mode != "auto" and not skip_analysis_banner:
             console.print("[bold cyan][SMART AI][/] Analyzing task...")
         console.print("[bold cyan][SMART AI][/] Execution mode: [bold green]ORCHESTRATION[/]")
+        console.print("[bold cyan][SMART AI][/] Activating [bold magenta]STRONG[/] intelligence...")
+        console.print(
+            f"[bold cyan][SMART AI][/] Effective intelligence: [bold magenta]{effective_intelligence.upper()}[/]"
+        )
         console.print("[bold cyan][SMART AI][/] Generating workflow...")
         plan = gw.orchestrate_plan(prompt)
 
@@ -105,8 +111,8 @@ def execute_native_prompt(
         for t in plan.get("tasks", []):
             console.print(f"  • [cyan]{t['task_id']}[/] ({t['name']}) -> [green]{t['agent_role']}[/]")
 
-        console.print("[bold cyan][SMART AI][/] Executing tasks...")
-        wf = gw.orchestrate_execute(prompt, user_preference=resolved_intelligence)
+        console.print("[bold cyan][SMART AI][/] Executing workflow...")
+        wf = gw.orchestrate_execute(prompt, user_preference=effective_intelligence)
         wf_id = wf.get("workflow_id", "")
 
         # Interactive approval loop if paused at a human-in-the-loop checkpoint
@@ -152,6 +158,14 @@ def execute_native_prompt(
             raise typer.Exit(code=1)
         else:
             print_success(f"Workflow {wf_id} status: {wf.get('status')}")
+
+        console.print("\n[bold cyan][SMART AI][/] Workflow completed.")
+        console.print(
+            f"[bold cyan][SMART AI][/] Effective intelligence: [bold magenta]{effective_intelligence.upper()}[/]"
+        )
+        console.print(
+            f"[bold cyan][SMART AI][/] Your saved intelligence preference remains: [bold green]{saved_intelligence.upper()}[/]"
+        )
 
     except AuthenticationError as exc:
         print_error(str(exc), hint="Run 'smartai login' to configure your gateway API key.")

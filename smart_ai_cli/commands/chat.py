@@ -303,10 +303,15 @@ def chat_cmd(
                     )
             continue
         elif user_input == "/status":
+            effective_note = (
+                " [dim](Effective during orchestration: STRONG)[/dim]"
+                if active_execution_mode == "orchestrate"
+                else ""
+            )
             console.print(
                 f"{CHAT_INDENT}[bold cyan]Session Status:[/]\n"
                 f"{CHAT_INDENT}  Execution Mode:     [bold magenta]{active_execution_mode.upper()}[/bold magenta]\n"
-                f"{CHAT_INDENT}  Model Intelligence: [bold green]{active_mode.upper()}[/bold green] (policy: [yellow]{active_policy}[/yellow])\n"
+                f"{CHAT_INDENT}  Model Intelligence: [bold green]{active_mode.upper()}[/bold green] (policy: [yellow]{active_policy}[/yellow]){effective_note}\n"
                 f"{CHAT_INDENT}  Temperature:        [white]{active_temp}[/white]\n"
                 f"{CHAT_INDENT}  Gateway URL:        [dim]{cfg.gateway_url}[/dim]"
             )
