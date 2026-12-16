@@ -522,3 +522,48 @@ async def test_gemini_execute_auto_recovers_from_retired_25_pro_404():
         assert seen_models == ["gemini-2.5-pro", "gemini-3.8-flash"]
     finally:
         await pm.aclose()
+
+
+@pytest.mark.asyncio
+async def test_gemini_503_high_demand_falls_back_to_alternate_available_model():
+    tried = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        if request.url.path.endswith("/v1beta/models"):
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {"name": "models/gemini-3.8-flash", "supportedGenerationMethods": ["generateContent"]},
+                        {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]},
+                    ]
+                },
+            )
+
+        payload = json.loads(request.content.decode("utf-8"))
+        tried.append(payload["model"])
+        if payload["model"] == "gemini-3.8-flash":
+            return httpx.Response(
+                503,
+                json={"error": {"code": 503, "message": "This model is currently experiencing high demand.", "status": "UNAVAILABLE"}},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "pong"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+            },
+        )
+
+    pm = ProviderManager()
+    pm._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        probe = await pm.test_connection(provider="google", api_key="AIzaSyValidKey123", model_id="", agent_type="weak")
+        assert probe["success"] is True
+        assert probe["model_id"] == "gemini-2.5-flash"
+        assert "gemini-3.8-flash" in tried
+        assert "gemini-2.5-flash" in tried
+    finally:
+        await pm.aclose()

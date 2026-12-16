@@ -449,3 +449,25 @@ class GatewayClient:
 
     def orchestrate_agents(self) -> Dict[str, Any]:
         return self._orch_request("GET", "/agents")
+
+    def _voice_request(self, method: str, path: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        url = f"{self.base_url}/v1/voice{path}"
+        try:
+            with httpx.Client(timeout=self.timeout) as http:
+                resp = http.request(method, url, headers=self._headers(), json=payload)
+                self._handle_response_error(resp)
+                return resp.json()
+        except httpx.RequestError as exc:
+            raise GatewayConnectionError(f"Failed to connect to gateway voice API: {exc}") from exc
+
+    def create_voice_session(self, language: str = "en") -> Dict[str, Any]:
+        return self._voice_request("POST", "/sessions", {"language": language})
+
+    def get_voice_session(self, session_id: str) -> Dict[str, Any]:
+        return self._voice_request("GET", f"/sessions/{session_id}")
+
+    def stop_voice_session(self, session_id: str) -> Dict[str, Any]:
+        return self._voice_request("POST", f"/sessions/{session_id}/stop")
+
+    def update_voice_session_language(self, session_id: str, language: str) -> Dict[str, Any]:
+        return self._voice_request("POST", f"/sessions/{session_id}/language", {"language": language})

@@ -137,5 +137,28 @@ app.add_typer(config_app, name="config")
 app.add_typer(orchestrate_app, name="orchestrate")
 
 
+@app.command(name="voice")
+def voice_cmd(
+    args: Optional[List[str]] = typer.Argument(None, help="Optional voice subcommand: stop, status, language <english|hindi>, help"),
+) -> None:
+    """Open or control the browser-native voice interface."""
+    from smart_ai_cli.client import GatewayClient
+    from smart_ai_cli.config import default_config_manager
+    from smart_ai_cli.voice.session import VoiceState, handle_voice_command
+
+    cfg = default_config_manager.load_config()
+    state = VoiceState(
+        language=getattr(cfg, "voice_language", "en"),
+        execution_mode=cfg.execution_mode,
+        intelligence_mode=cfg.default_mode,
+        policy=cfg.default_policy,
+        temperature=cfg.default_temperature,
+        use_stream=cfg.stream_output,
+    )
+    cmd = "/voice" + (" " + " ".join(args) if args else "")
+    client = GatewayClient()
+    handle_voice_command(cmd, state=state, client=client)
+
+
 if __name__ == "__main__":
     app()

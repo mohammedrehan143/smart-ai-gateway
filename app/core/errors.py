@@ -73,14 +73,21 @@ class RequestTimeoutError(GatewayError):
 
 
 class ProviderServerError(GatewayError):
-    def __init__(self, message: str = "Provider upstream error", trace_id: Optional[str] = None):
+    def __init__(
+        self,
+        message: str = "Provider upstream error",
+        trace_id: Optional[str] = None,
+        status_code: int = 502,
+        retry_after_s: Optional[float] = None,
+    ):
         super().__init__(
             message=message,
             error_type="provider_server_error",
-            status_code=502,
+            status_code=status_code,
             retryable=True,
             trace_id=trace_id,
         )
+        self.retry_after_s = retry_after_s
 
 
 class ProviderAuthError(GatewayError):

@@ -9,10 +9,24 @@ from app.core.errors import GatewayError
 
 
 def is_retryable_error(error: Exception) -> bool:
-    """Determine if an exception is transient (network, 408, 429, 5xx, timeout) and safe to retry."""
+    """Determine if an exception is transient (network, 408, 429, 5xx, timeout) and safe to retry.
+
+    Explicitly excludes authentication failures, invalid model errors, and malformed requests.
+    """
     if isinstance(error, GatewayError):
         return error.retryable
     return False
+
+
+def parse_retry_after(header_value: Optional[str]) -> Optional[float]:
+    """Parses a numeric Retry-After header (seconds) safely; returns None if missing or non-numeric."""
+    if not header_value:
+        return None
+    try:
+        val = float(str(header_value).strip())
+        return val if val > 0 else None
+    except (TypeError, ValueError):
+        return None
 
 
 def calculate_backoff(

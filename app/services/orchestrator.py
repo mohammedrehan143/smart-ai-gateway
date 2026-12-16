@@ -39,6 +39,7 @@ from app.domain.entities import (
 )
 from app.domain.evaluator import InlineEvaluationResult, ResponseQualityEvaluator
 from app.domain.interfaces import CacheService, TraceRepository
+from app.domain.circuit_breaker import default_circuit_registry
 from app.domain.retry import DeadlineTracker, calculate_backoff, is_retryable_error
 from app.domain.router import DeterministicRouter, default_router
 from app.providers.base import BaseProviderAdapter
@@ -365,13 +366,21 @@ class ChatOrchestrator:
             elif settings.FALLBACK_MODEL_ALIAS != model_alias:
                 models_to_try.append((settings.FALLBACK_MODEL_ALIAS, True))
 
-            for current_model, is_fallback in models_to_try:
+            for idx, (current_model, is_fallback) in enumerate(models_to_try):
                 if completion is not None:
                     break
                 if is_fallback and deadline.is_expired:
                     break
+                # Skip temporarily unhealthy fallback models if another candidate remains
+                has_remaining = idx < len(models_to_try) - 1
+                if is_fallback and has_remaining and not default_circuit_registry.is_model_healthy(current_model):
+                    logger.info(
+                        f"[ROUTING_HEALTH] Skipping temporarily unhealthy model={current_model} "
+                        f"provider={provider_name} (circuit OPEN)"
+                    )
+                    continue
 
-                max_stage_attempts = 2
+                max_stage_attempts = 2 if is_fallback else 3
                 stage_attempts = 0
 
                 while stage_attempts < max_stage_attempts and not deadline.is_expired:
@@ -406,6 +415,13 @@ class ChatOrchestrator:
                                 )
                         final_model_alias = current_model
                         fallback_used = is_fallback
+                        default_circuit_registry.record_outcome(current_model, success=True)
+                        if is_fallback or stage_attempts > 1:
+                            logger.info(
+                                f"[PROVIDER_RECOVERY] provider={completion.provider if completion else provider_name} "
+                                f"model={current_model} http_status=200 retry_attempts={stage_attempts - 1} "
+                                f"final_fallback_provider={completion.provider if (is_fallback and completion) else 'none'}"
+                            )
                         break
                     except GatewayError as ge:
                         from app.core.errors import ProviderAuthError
@@ -417,19 +433,39 @@ class ChatOrchestrator:
                         http_st = ge.status_code
                         if hasattr(ge, "retry_after_s"):
                             retry_after_s = ge.retry_after_s
+                        if is_retryable_error(ge):
+                            default_circuit_registry.record_outcome(current_model, success=False, error=ge)
+                        logger.warning(
+                            f"[PROVIDER_FAILURE] provider={provider_name} model={current_model} "
+                            f"http_status={http_st} retry_attempts={stage_attempts - 1} "
+                            f"retryable={is_retryable_error(ge)} is_fallback={is_fallback}"
+                        )
                         if not is_retryable_error(ge) or deadline.is_expired:
                             break
-                        delay = calculate_backoff(stage_attempts, retry_after_s=retry_after_s)
-                        await asyncio.sleep(min(delay, deadline.remaining_seconds))
+                        if stage_attempts < max_stage_attempts:
+                            delay = calculate_backoff(
+                                stage_attempts,
+                                base_delay_s=0.1,
+                                max_delay_s=2.0,
+                                jitter=True,
+                                retry_after_s=retry_after_s,
+                            )
+                            await asyncio.sleep(min(delay, deadline.remaining_seconds))
                     except Exception as ex:
                         last_error = ex
                         attempt_status = "failure"
                         error_cat = "provider_server_error"
                         http_st = 502
+                        default_circuit_registry.record_outcome(current_model, success=False, error=ex)
+                        logger.warning(
+                            f"[PROVIDER_FAILURE] provider={provider_name} model={current_model} "
+                            f"http_status=502 retry_attempts={stage_attempts - 1} is_fallback={is_fallback}"
+                        )
                         if deadline.is_expired:
                             break
-                        delay = calculate_backoff(stage_attempts)
-                        await asyncio.sleep(min(delay, deadline.remaining_seconds))
+                        if stage_attempts < max_stage_attempts:
+                            delay = calculate_backoff(stage_attempts, base_delay_s=0.1, max_delay_s=2.0, jitter=True)
+                            await asyncio.sleep(min(delay, deadline.remaining_seconds))
                     finally:
                         attempt_end = time.time()
                         attempt_rec = ProviderAttemptRecord(
@@ -591,9 +627,20 @@ class ChatOrchestrator:
         if not completion:
             span.finish(status="ERROR")
             if isinstance(last_error, GatewayError):
+                from app.core.errors import ProviderServerError
+
                 last_error.trace_id = trace_id
+                if isinstance(last_error, ProviderServerError):
+                    raise ProviderUnavailableError(
+                        f"All configured AI providers are temporarily unavailable (last status: HTTP {last_error.status_code}). "
+                        "Please try again shortly.",
+                        trace_id=trace_id,
+                    ) from last_error
                 raise last_error
-            raise ProviderUnavailableError("All attempts and fallback failed to produce completion", trace_id=trace_id)
+            raise ProviderUnavailableError(
+                "All configured AI providers are temporarily unavailable. Please try again shortly.",
+                trace_id=trace_id,
+            )
 
         # Populate Two-Tier Cache on Success
         if cache_eligible and cache_key:

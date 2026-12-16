@@ -127,7 +127,7 @@ class ExecutionEngine:
         conversation_history: Optional[List[Dict[str, str]]] = None,
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
-        max_retries: int = 1,
+        max_retries: int = 2,
         tools: Optional[List[Dict[str, Any]]] = None,
     ) -> GatewayExecutionResponse:
         """Executes prompt with intelligent routing, retries, and fallback to alternate agent.
@@ -268,10 +268,25 @@ class ExecutionEngine:
                     )
                 break
             except Exception as exc:
+                from app.domain.retry import calculate_backoff, is_retryable_error
+
                 execution_error = exc
-                logger.warning(f"Agent execution attempt {attempt + 1} failed for {chosen_agent_type}: {exc}")
-                if attempt < max_retries:
-                    await asyncio.sleep(0.5 * (2**attempt))
+                http_status = getattr(exc, "status_code", "err")
+                retryable = is_retryable_error(exc) or isinstance(exc, asyncio.TimeoutError)
+                logger.warning(
+                    f"[EXEC_RETRY] agent={chosen_agent_type} http_status={http_status} "
+                    f"retry_attempts={attempt} retryable={retryable}"
+                )
+                if not retryable or attempt >= max_retries:
+                    break
+                delay = calculate_backoff(
+                    attempt + 1,
+                    base_delay_s=0.25,
+                    max_delay_s=4.0,
+                    jitter=True,
+                    retry_after_s=getattr(exc, "retry_after_s", None),
+                )
+                await asyncio.sleep(delay)
 
         # 5. Fallback Handling
         if result is None:

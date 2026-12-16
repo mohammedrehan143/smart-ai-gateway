@@ -24,6 +24,7 @@ from app.api.v1.models import router as models_router
 from app.api.v1.orchestration import router as orchestration_router
 from app.api.v1.platform import router as platform_router
 from app.api.v1.routing import router as routing_router
+from app.api.v1.voice import router as voice_router
 from app.core.config import settings
 from app.core.errors import GatewayError
 from app.core.rate_limiter import default_rate_limiter, extract_client_ip
@@ -209,6 +210,7 @@ app.include_router(agents_gateway_router)
 app.include_router(orchestration_router)
 app.include_router(platform_router)
 app.include_router(cockpit_router)
+app.include_router(voice_router)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 

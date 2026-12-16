@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import sys
 import threading
+import webbrowser
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
+from urllib.parse import urlencode
 
 from smart_ai_cli.agent_runner import AutonomousAgentRunner
 from smart_ai_cli.classifier import classify_task_complexity
@@ -43,18 +45,20 @@ class VoiceState:
     policy: str = "adaptive"
     temperature: float = 0.2
     use_stream: bool = True
+    session_id: str = ""
+    session_url: str = ""
+    status: str = "idle"
+    browser_opened: bool = False
 
 
 def print_voice_help(indent: str = VOICE_INDENT) -> None:
     console.print(
         f"{indent}[bold cyan]Voice Mode Commands:[/]\n"
-        f"{indent}  /voice                   - Start continuous voice conversation\n"
-        f"{indent}  /voice stop              - Stop voice conversation and return to normal CLI\n"
-        f"{indent}  /voice status            - Show microphone, STT, TTS, and language status\n"
-        f"{indent}  /voice language english  - Switch voice language to English\n"
-        f"{indent}  /voice language hindi    - Switch voice language to Hindi\n"
-        f"{indent}  /voice mute              - Disable spoken responses\n"
-        f"{indent}  /voice unmute            - Enable spoken responses\n"
+        f"{indent}  /voice                   - Open the dashboard voice interface in your browser\n"
+        f"{indent}  /voice stop              - Stop the active voice session\n"
+        f"{indent}  /voice status            - Show voice session state and selected language\n"
+        f"{indent}  /voice language english  - Switch voice language to English (en-IN)\n"
+        f"{indent}  /voice language hindi    - Switch voice language to Hindi (hi-IN)\n"
         f"{indent}  /voice help              - Show this voice help message"
     )
 
@@ -390,6 +394,129 @@ class VoiceSession:
             console.print(f"{VOICE_INDENT}[dim]Voice mode stopped. Returned to normal CLI.[/dim]\n")
 
 
+def _normalize_voice_lang(code: str) -> str:
+    c = (code or "en").lower().strip()
+    return "hi" if c in ("hi", "hindi") else "en"
+
+
+def _build_voice_dashboard_url(base_url: str, language: str, session_id: str = "") -> str:
+    clean_base = (base_url or "http://localhost:8000").rstrip("/")
+    params: Dict[str, str] = {"voice": "1", "lang": _normalize_voice_lang(language)}
+    if session_id:
+        params["voice_session"] = session_id
+    return f"{clean_base}/?{urlencode(params)}"
+
+
+def open_browser_voice_session(
+    state: VoiceState,
+    client: Optional[GatewayClient] = None,
+    browser_opener: Callable[[str], bool] = webbrowser.open,
+    indent: str = VOICE_INDENT,
+) -> None:
+    """Opens the dashboard's browser-native voice interface without passing any API key in the URL."""
+    cfg = default_config_manager.load_config()
+    base_url = getattr(client, "base_url", None) or cfg.gateway_url
+    lang = _normalize_voice_lang(state.language)
+    state.language = lang
+
+    session_id = ""
+    activation_status = "Pending browser confirmation"
+    if client is not None:
+        try:
+            created = client.create_voice_session(language=lang)
+            session_id = str(created.get("session_id") or "")
+            state.session_id = session_id
+            state.status = str(created.get("status") or "pending_browser")
+            state.active = bool(created.get("active", True))
+        except Exception as exc:
+            activation_status = f"Dashboard opened (session control unavailable: {exc})"
+            state.status = "pending_browser"
+            state.active = True
+    else:
+        state.status = "pending_browser"
+        state.active = True
+
+    url = _build_voice_dashboard_url(base_url, lang, session_id=session_id)
+    state.session_url = url
+
+    opened = False
+    try:
+        opened = bool(browser_opener(url))
+    except Exception:
+        opened = False
+    state.browser_opened = opened
+
+    console.print(
+        f"{indent}[bold cyan]SMART AI VOICE INTERFACE (Browser-Native)[/]\n"
+        f"{indent}  Voice URL:         [link={url}]{url}[/link]\n"
+        f"{indent}  Activation Status: [bold green]{activation_status}[/]"
+        + (" [dim](browser launched)[/dim]\n" if opened else " [yellow](open URL manually in your browser)[/yellow]\n")
+        + f"{indent}  Language:          [bold magenta]{_lang_display_name(lang)} ({'hi-IN' if lang == 'hi' else 'en-IN'})[/]\n"
+        f"{indent}  Authentication:    Uses your existing dashboard login/session (no API key in URL).\n"
+        f"{indent}  [bold yellow]Action Required:[/]   Microphone capture runs in your browser, not the CLI.\n"
+        f"{indent}                     Confirm microphone activation in the browser by clicking the Mic button."
+    )
+
+
+def stop_browser_voice_session(
+    state: VoiceState,
+    client: Optional[GatewayClient] = None,
+    indent: str = VOICE_INDENT,
+) -> None:
+    """Stops the active browser voice session via secure session control, or instructs the user."""
+    if state.session_id and client is not None:
+        try:
+            resp = client.stop_voice_session(state.session_id)
+            state.active = bool(resp.get("active", False))
+            state.status = str(resp.get("status") or "stopped")
+            console.print(
+                f"{indent}[bold green]✔[/] Voice session [dim]{state.session_id[:8]}[/dim] stopped via secure session control."
+            )
+            return
+        except Exception as exc:
+            state.active = False
+            state.status = "unknown"
+            console.print(
+                f"{indent}[bold yellow]▲[/] Could not reach browser voice session control ({exc}).\n"
+                f"{indent}  Please stop the voice session directly in your browser (click ⏹ Stop)."
+            )
+            return
+
+    state.active = False
+    state.status = "stopped"
+    console.print(
+        f"{indent}[bold yellow]▲[/] No remotely controllable browser voice session is registered.\n"
+        f"{indent}  If voice is currently running in your browser, please click ⏹ Stop in the dashboard."
+    )
+
+
+def print_browser_voice_status(
+    state: VoiceState,
+    client: Optional[GatewayClient] = None,
+    indent: str = VOICE_INDENT,
+) -> None:
+    """Displays voice session state and selected language."""
+    if state.session_id and client is not None:
+        try:
+            remote = client.get_voice_session(state.session_id)
+            state.status = str(remote.get("status") or state.status)
+            state.active = bool(remote.get("active", state.active))
+            if remote.get("language") in ("en", "hi"):
+                state.language = remote["language"]
+        except Exception:
+            pass
+
+    console.print(
+        f"{indent}[bold cyan]Voice Status:[/]\n"
+        f"{indent}  Session State:  [bold]{state.status}[/] ({'Active' if state.active else 'Inactive'})\n"
+        f"{indent}  Language:       [bold magenta]{_lang_display_name(state.language)}[/]\n"
+        f"{indent}  Audio Capture:  Browser (Web Speech API — CLI does not capture microphone audio)\n"
+        + (f"{indent}  Voice URL:      {state.session_url}\n" if state.session_url else "")
+        + f"{indent}  Execution Mode: [bold]{state.execution_mode.upper()}[/]\n"
+        f"{indent}  Intelligence:   [bold]{state.intelligence_mode.upper()}[/]"
+    )
+
+
 def handle_voice_command(
     user_input: str,
     state: VoiceState,
@@ -398,44 +525,51 @@ def handle_voice_command(
     conversation: Optional[List[Dict[str, Any]]] = None,
     session: Optional[VoiceSession] = None,
     session_factory: Optional[Callable[..., VoiceSession]] = None,
+    browser_opener: Callable[[str], bool] = webbrowser.open,
 ) -> Optional[VoiceSession]:
     """Handles `/voice` and all `/voice <subcommand>` commands without conflicting with /mode or /intelligence."""
     parts = user_input.strip().split()
     sub = parts[1].lower() if len(parts) > 1 else ""
 
     if not sub:
-        if session and session.state.active:
-            console.print(f"{VOICE_INDENT}[dim]Voice mode is already active.[/dim]")
-            return session
-        if client is None or agent_runner is None or conversation is None:
-            console.print(f"{VOICE_INDENT}[bold red]✖[/] Cannot start voice session without active chat context.")
-            return session
-        factory = session_factory or VoiceSession
-        new_session = factory(
-            client=client,
-            agent_runner=agent_runner,
-            conversation=conversation,
-            state=state,
-        )
-        new_session.run()
-        return new_session
+        if session_factory is not None and client is not None and agent_runner is not None and conversation is not None:
+            factory = session_factory
+            new_session = factory(
+                client=client,
+                agent_runner=agent_runner,
+                conversation=conversation,
+                state=state,
+            )
+            new_session.run()
+            return new_session
+        open_browser_voice_session(state=state, client=client, browser_opener=browser_opener)
+        return session
 
     if sub == "stop":
         if session and session.state.active:
             session.stop()
+        elif state.session_id or state.active:
+            stop_browser_voice_session(state=state, client=client)
         else:
             state.active = False
-            console.print(f"{VOICE_INDENT}[dim]Voice mode is not active.[/dim]")
+            state.status = "stopped"
+            console.print(
+                f"{indent_or_default()}Voice session is not active in CLI. "
+                "If a browser voice tab is open, stop it directly in the browser (click ⏹ Stop)."
+            )
         return session
 
     if sub == "status":
-        print_voice_status(
-            state=state,
-            mic_status=session.mic_status if session else None,
-            stt=session.stt if session else None,
-            tts=session.tts if session else None,
-            tts_status=session.tts_status if session else None,
-        )
+        if session is not None:
+            print_voice_status(
+                state=state,
+                mic_status=session.mic_status,
+                stt=session.stt,
+                tts=session.tts,
+                tts_status=session.tts_status,
+            )
+        else:
+            print_browser_voice_status(state=state, client=client)
         return session
 
     if sub in ("language", "lang"):
@@ -448,10 +582,20 @@ def handle_voice_command(
         target = parts[2].lower()
         if target in ("english", "en"):
             state.language = "en"
-            console.print(f"{VOICE_INDENT}[bold green]✔[/] Voice language set to: [bold magenta]English[/]")
+            if state.session_id and client is not None:
+                try:
+                    client.update_voice_session_language(state.session_id, "en")
+                except Exception:
+                    pass
+            console.print(f"{VOICE_INDENT}[bold green]✔[/] Voice language set to: [bold magenta]English (en-IN)[/]")
         elif target in ("hindi", "hi"):
             state.language = "hi"
-            console.print(f"{VOICE_INDENT}[bold green]✔[/] Voice language set to: [bold magenta]Hindi[/]")
+            if state.session_id and client is not None:
+                try:
+                    client.update_voice_session_language(state.session_id, "hi")
+                except Exception:
+                    pass
+            console.print(f"{VOICE_INDENT}[bold green]✔[/] Voice language set to: [bold magenta]Hindi (hi-IN)[/]")
         else:
             console.print(
                 f"{VOICE_INDENT}[bold yellow]▲[/] Unsupported voice language '{parts[2]}'. "
@@ -478,3 +622,7 @@ def handle_voice_command(
     console.print(f"{VOICE_INDENT}[bold yellow]▲[/] Unknown /voice subcommand '{sub}'.")
     print_voice_help()
     return session
+
+
+def indent_or_default() -> str:
+    return VOICE_INDENT

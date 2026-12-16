@@ -22,7 +22,7 @@ from app.core.logging import get_logger
 from app.core.network_security import validate_provider_base_url
 from app.core.prompts import GATEWAY_SYSTEM_PROMPT, sanitize_llm_response
 from app.domain.circuit_breaker import default_circuit_registry
-from app.domain.retry import calculate_backoff, is_retryable_error
+from app.domain.retry import calculate_backoff, is_retryable_error, parse_retry_after
 
 logger = get_logger("agents.provider_manager")
 
@@ -391,18 +391,17 @@ class ProviderManager:
         elif status == 408:
             raise RequestTimeoutError(f"Request to {provider} timed out (408): {err_text}")
         elif status == 429:
-            retry_after = response.headers.get("Retry-After")
-            retry_s = 2.0
-            if retry_after:
-                try:
-                    retry_s = float(retry_after)
-                except ValueError:
-                    retry_s = 2.0
+            retry_s = parse_retry_after(response.headers.get("Retry-After")) or 2.0
             raise RateLimitError(f"Rate limit exceeded for {provider}: {err_text}", retry_after_s=retry_s)
         elif status == 404:
             raise InvalidRequestError(f"Model or endpoint not found on {provider}: {err_text}")
         elif status >= 500:
-            raise ProviderServerError(f"{provider} returned server error ({status}): {err_text}")
+            retry_s = parse_retry_after(response.headers.get("Retry-After"))
+            raise ProviderServerError(
+                f"{provider} returned server error ({status}): {err_text}",
+                status_code=status,
+                retry_after_s=retry_s,
+            )
         else:
             raise InvalidRequestError(f"{provider} rejected request ({status}): {err_text}")
 
@@ -449,7 +448,7 @@ class ProviderManager:
                 max_tokens=5,
                 base_url=base_url,
                 timeout_seconds=probe_timeout,
-                max_attempts=1,
+                max_attempts=2,
                 reasoning_effort="none",
             )
             elapsed_ms = int((time.time() - start) * 1000)
@@ -461,36 +460,43 @@ class ProviderManager:
                 "sample_response": res.content[:60],
                 "model_id": actual_model,
             }
-        except InvalidRequestError as exc:
-            # On model-not-found / unsupported error for Gemini, force-refresh ListModels and retry once
+        except (InvalidRequestError, ProviderServerError, RateLimitError) as exc:
+            # On 404 or transient 503/429 overload for Gemini, try another available ListModels candidate
             if p in ("google", "gemini"):
                 try:
                     discovered = await self.discover_models(
-                        p, api_key, base_url=base_url, agent_type=agent_type, force_refresh=True
+                        p,
+                        api_key,
+                        base_url=base_url,
+                        agent_type=agent_type,
+                        force_refresh=isinstance(exc, InvalidRequestError),
                     )
-                    fallback_model = discovered["preferred_model"]
-                    if fallback_model != resolved_model:
-                        res = await self.execute(
-                            provider=provider,
-                            api_key=api_key,
-                            model_id=fallback_model,
-                            messages=test_messages,
-                            temperature=0.0,
-                            max_tokens=5,
-                            base_url=base_url,
-                            timeout_seconds=probe_timeout,
-                            max_attempts=1,
-                            reasoning_effort="none",
-                        )
-                        elapsed_ms = int((time.time() - start) * 1000)
-                        return {
-                            "success": True,
-                            "latency_ms": elapsed_ms,
-                            "message": f"Successfully verified connection to {provider} ({fallback_model})",
-                            "sample_response": res.content[:60],
-                            "model_id": fallback_model,
-                            "available_models": discovered["model_ids"],
-                        }
+                    alternates = [m for m in discovered["model_ids"] if m != resolved_model]
+                    for alt_model in alternates[:2]:
+                        try:
+                            res = await self.execute(
+                                provider=provider,
+                                api_key=api_key,
+                                model_id=alt_model,
+                                messages=test_messages,
+                                temperature=0.0,
+                                max_tokens=5,
+                                base_url=base_url,
+                                timeout_seconds=probe_timeout,
+                                max_attempts=1,
+                                reasoning_effort="none",
+                            )
+                            elapsed_ms = int((time.time() - start) * 1000)
+                            return {
+                                "success": True,
+                                "latency_ms": elapsed_ms,
+                                "message": f"Successfully verified connection to {provider} ({alt_model})",
+                                "sample_response": res.content[:60],
+                                "model_id": alt_model,
+                                "available_models": discovered["model_ids"],
+                            }
+                        except Exception:
+                            continue
                 except Exception as disc_exc:
                     elapsed_ms = int((time.time() - start) * 1000)
                     return {
@@ -589,14 +595,42 @@ class ProviderManager:
 
                 is_retryable = is_retryable_error(exc) or isinstance(exc, (httpx.TimeoutException, httpx.RequestError))
                 if not is_retryable or attempt >= attempts_limit:
+                    # If Google 503/429 exhausted retries on this model, try an alternate available Gemini model
+                    if p in ("google", "gemini") and isinstance(exc, (ProviderServerError, RateLimitError)):
+                        try:
+                            discovered = await self.discover_models(p, api_key, base_url=base_url)
+                            for alt_model in discovered["model_ids"]:
+                                if alt_model != model_id and default_circuit_registry.is_model_healthy(alt_model):
+                                    resp = await self._execute_single_attempt(
+                                        provider=p,
+                                        api_key=api_key,
+                                        model_id=alt_model,
+                                        messages=messages,
+                                        temperature=temperature,
+                                        max_tokens=max_tokens,
+                                        base_url=base_url,
+                                        timeout_seconds=eff_timeout,
+                                        reasoning_effort=reasoning_effort,
+                                        tools=tools,
+                                    )
+                                    default_circuit_registry.record_outcome(alt_model, success=True)
+                                    logger.info(
+                                        f"[PROVIDER_DIAG] provider={p} model={model_id} http_status={getattr(exc, 'status_code', 503)} "
+                                        f"retry_attempts={attempt} final_fallback_provider={p}:{alt_model}"
+                                    )
+                                    return resp
+                        except Exception:
+                            pass
+
                     if getattr(exc, "status_code", None) == 404 or isinstance(exc, InvalidRequestError):
                         self.invalidate_model_cache(p, api_key, base_url)
                     default_circuit_registry.record_outcome(model_id, success=False, error=exc)
                     logger.warning(
                         f"[PROVIDER_DIAG] provider={p} model={model_id} start_ts={req_start:.3f} "
                         f"duration_ms={int((time.time() - req_start) * 1000)} timeout_s={eff_timeout} "
-                        f"attempts={attempt} http_status={getattr(exc, 'status_code', 'err')} "
-                        f"failure_category={getattr(exc, 'error_type', type(exc).__name__)}"
+                        f"retry_attempts={attempt} http_status={getattr(exc, 'status_code', 'err')} "
+                        f"failure_category={getattr(exc, 'error_type', type(exc).__name__)} "
+                        f"final_fallback_provider=none"
                     )
                     raise exc
 
@@ -609,7 +643,8 @@ class ProviderManager:
                     retry_after_s=retry_s if (retry_s := retry_after_s) else None,
                 )
                 logger.warning(
-                    f"Provider execution attempt {attempt} for {p}:{model_id} failed ({type(exc).__name__}). Retrying in {backoff_delay:.2f}s..."
+                    f"[PROVIDER_RETRY] provider={p} model={model_id} http_status={getattr(exc, 'status_code', 'err')} "
+                    f"retry_attempts={attempt} delay_s={backoff_delay:.2f}"
                 )
                 await asyncio.sleep(backoff_delay)
 

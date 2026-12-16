@@ -1270,9 +1270,18 @@
                     <select id="voice-speaker-select" aria-label="Voice speaker" onchange="setVoiceSpeaker(this.value)" style="background:rgba(255,255,255,0.05); color:var(--text-primary); border:1px solid var(--border-subtle); border-radius:6px; padding:2px 6px; font-size:0.74rem; max-width:150px;">
                         <option value="">Default Voice</option>
                     </select>
+                    <select id="voice-speed-select" aria-label="Voice speed" onchange="setVoiceSpeed(this.value)" title="Speech playback speed" style="background:rgba(255,255,255,0.05); color:var(--text-primary); border:1px solid var(--border-subtle); border-radius:6px; padding:2px 6px; font-size:0.74rem;">
+                        <option value="0.75">0.75x</option>
+                        <option value="1" selected>1.0x</option>
+                        <option value="1.25">1.25x</option>
+                        <option value="1.5">1.5x</option>
+                    </select>
                     <button id="voice-mute-btn" type="button" class="btn-icon" onclick="toggleTtsMode()" title="Mute/Unmute spoken responses" aria-label="Mute or unmute voice output" style="font-size:0.74rem; width:auto; padding:2px 8px;">🔊 Unmuted</button>
                     <button id="voice-stop-btn" type="button" class="btn-icon" onclick="stopVoiceSession()" title="Stop voice listening and speaking" aria-label="Stop voice" style="font-size:0.74rem; width:auto; padding:2px 8px; color:#fca5a5;">⏹ Stop</button>
                 </div>
+            </div>
+            <div id="voice-privacy-note" style="font-size: 0.68rem; color: var(--text-muted); text-align: center; margin-bottom: 2px;">
+                Browser speech recognition may use your browser vendor's cloud service (not guaranteed offline). Audio is never stored on the gateway.
             </div>
             <div id="voice-status-banner" aria-live="polite" style="font-size: 0.75rem; color: #fca5a5; text-align: center; min-height: 18px; margin-bottom: 4px;"></div>
             <div class="input-capsule">
@@ -2015,6 +2024,7 @@
             }
 
             appendUserMessage(text);
+            try { localStorage.setItem('smartai_prompt_draft', text); } catch (_) {}
             userPrompt.value = '';
             autoResizeTextarea(userPrompt);
 
@@ -2035,7 +2045,7 @@
             let usageMeta = null;
 
             try {
-                const response = await fetch('/api/gateway/stream', {
+                const response = await fetchWithColdStartRetry('/api/gateway/stream', {
                     method: 'POST',
                     headers: getAuthHeaders({
                         'Content-Type': 'application/json'
@@ -2047,11 +2057,18 @@
                         conversation_history: conversationMessages.slice(-6)
                     }),
                     signal: abortController.signal
+                }, (attempt, delayMs, reason) => {
+                    const sec = Math.round(delayMs / 1000);
+                    const banner = document.getElementById('voice-status-banner');
+                    const msg = `⏳ Gateway waking up (${reason}) — Render Free cold start can take ~60s. Retrying in ${sec}s (attempt ${attempt})...`;
+                    if (banner) banner.textContent = msg;
+                    slot.contentDiv.innerHTML = `<div style="color:#fcd34d; font-size:0.88rem;">${escapeHtml(msg)}</div>`;
                 });
 
                 if (!response.ok) {
                     throw new Error(`Gateway returned HTTP ${response.status}: ${response.statusText}`);
                 }
+                try { localStorage.removeItem('smartai_prompt_draft'); } catch (_) {}
 
                 const reader = response.body.getReader();
                 const decoder = new TextDecoder('utf-8');
@@ -2180,8 +2197,19 @@
 
             } catch (err) {
                 console.error("Execution error:", err);
-                slot.metaHeader.innerHTML = `<span class="agent-badge-inline" style="background:rgba(239,68,68,0.2); color:#ef4444; border:1px solid rgba(239,68,68,0.4);">⚠️ Execution Failure</span>`;
-                slot.contentDiv.innerHTML = `<div style="color:var(--danger); font-size:0.9rem;">${escapeHtml(err.message)}</div>`;
+                const isAbort = err && err.name === 'AbortError';
+                if (!isAbort) {
+                    // Preserve the user's transcript/draft so nothing is lost on cold start or network failure
+                    if (!userPrompt.value.trim()) {
+                        userPrompt.value = text;
+                        autoResizeTextarea(userPrompt);
+                    }
+                    if (window.SmartAIVoice) {
+                        window.SmartAIVoice.setState('error', err.message || 'Gateway unavailable');
+                    }
+                }
+                slot.metaHeader.innerHTML = `<span class="agent-badge-inline" style="background:rgba(239,68,68,0.2); color:#ef4444; border:1px solid rgba(239,68,68,0.4);">⚠️ ${isAbort ? 'Cancelled' : 'Execution Failure'}</span>`;
+                slot.contentDiv.innerHTML = `<div style="color:var(--danger); font-size:0.9rem;">${escapeHtml(isAbort ? 'Request cancelled.' : (err.message + ' — Your transcript/draft has been preserved in the input box.'))}</div>`;
             } finally {
                 isStreaming = false;
                 btnSubmit.disabled = false;
@@ -2453,11 +2481,21 @@
             return fallbackMessage;
         }
 
-        // Load Active Agent Status into Sidebar
+        // Load Active Agent Status into Sidebar (with Render Free cold-start retry)
         async function loadAgentStatus() {
+            const banner = document.getElementById('voice-status-banner');
             try {
-                const res = await fetch('/api/agents/config', { headers: getAuthHeaders() });
+                const res = await fetchWithColdStartRetry('/api/agents/config', { headers: getAuthHeaders() }, (attempt, delayMs, reason) => {
+                    const sec = Math.round(delayMs / 1000);
+                    if (banner) {
+                        banner.style.color = '#fcd34d';
+                        banner.textContent = `⏳ Connecting to gateway (${reason}) — Render Free cold start may take ~60s. Retrying in ${sec}s...`;
+                    }
+                });
                 if (res.ok) {
+                    if (banner && banner.textContent.includes('Connecting to gateway')) {
+                        banner.textContent = '';
+                    }
                     const data = await res.json();
                     const weak = data.agents && data.agents.weak;
                     const strong = data.agents && data.agents.strong;
@@ -3212,6 +3250,47 @@
             window.SmartAIVoice.setSelectedVoice(sel.value);
         }
 
+        let activeVoiceSessionId = '';
+        let voiceSessionPollTimer = null;
+
+        async function fetchWithColdStartRetry(url, options = {}, onRetry = null) {
+            const backoffDelays = [2000, 4000, 8000, 16000, 20000];
+            let lastErr = null;
+            for (let attempt = 0; attempt <= backoffDelays.length; attempt++) {
+                if (options.signal && options.signal.aborted) {
+                    throw new DOMException('Aborted', 'AbortError');
+                }
+                try {
+                    const res = await fetch(url, options);
+                    if (res.status === 502 || res.status === 503 || res.status === 504) {
+                        if (attempt < backoffDelays.length) {
+                            const delay = backoffDelays[attempt];
+                            if (onRetry) onRetry(attempt + 1, delay, `HTTP ${res.status}`);
+                            await new Promise((r) => setTimeout(r, delay));
+                            continue;
+                        }
+                    }
+                    return res;
+                } catch (err) {
+                    if (err && err.name === 'AbortError') throw err;
+                    lastErr = err;
+                    if (attempt < backoffDelays.length) {
+                        const delay = backoffDelays[attempt];
+                        if (onRetry) onRetry(attempt + 1, delay, 'service unavailable');
+                        await new Promise((r) => setTimeout(r, delay));
+                        continue;
+                    }
+                }
+            }
+            throw lastErr || new Error('Gateway temporarily unavailable after cold-start retries.');
+        }
+
+        function setVoiceSpeed(rate) {
+            if (window.SmartAIVoice) {
+                window.SmartAIVoice.setRate(rate);
+            }
+        }
+
         function updateVoiceStatePill(state) {
             const pill = document.getElementById('voice-state-pill');
             if (!pill) return;
@@ -3220,6 +3299,8 @@
                 listening: { text: '🔴 Listening...', bg: 'rgba(239,68,68,0.22)', fg: '#fca5a5' },
                 processing: { text: '⏳ Processing...', bg: 'rgba(245,158,11,0.22)', fg: '#fcd34d' },
                 speaking: { text: '🔊 Speaking...', bg: 'rgba(16,185,129,0.22)', fg: '#6ee7b7' },
+                interrupted: { text: '✋ Interrupted', bg: 'rgba(249,115,22,0.22)', fg: '#fdba74' },
+                error: { text: '⚠️ Voice Error', bg: 'rgba(239,68,68,0.28)', fg: '#fca5a5' },
             };
             const cfg = map[state] || map.idle;
             pill.textContent = cfg.text;
@@ -3246,16 +3327,58 @@
             }
         }
 
-        function stopVoiceSession() {
+        function stopVoiceSessionPolling() {
+            if (voiceSessionPollTimer) {
+                clearInterval(voiceSessionPollTimer);
+                voiceSessionPollTimer = null;
+            }
+        }
+
+        function startVoiceSessionPolling() {
+            stopVoiceSessionPolling();
+            if (!activeVoiceSessionId) return;
+            voiceSessionPollTimer = setInterval(async () => {
+                if (!activeVoiceSessionId) {
+                    stopVoiceSessionPolling();
+                    return;
+                }
+                try {
+                    const res = await fetch(`/v1/voice/sessions/${encodeURIComponent(activeVoiceSessionId)}`, {
+                        headers: getAuthHeaders()
+                    });
+                    if (!res.ok) return;
+                    const data = await res.json();
+                    if (data.status === 'stopped' || !data.active) {
+                        stopVoiceSession(true);
+                        const banner = document.getElementById('voice-status-banner');
+                        if (banner) banner.textContent = 'Voice session stopped via CLI control.';
+                    } else if (data.language && data.language !== currentLanguage) {
+                        setVoiceLanguage(data.language);
+                    }
+                } catch (_) {}
+            }, 3000);
+        }
+
+        function stopVoiceSession(fromRemote = false) {
             const banner = document.getElementById('voice-status-banner');
             const live = document.getElementById('voice-live-transcript');
             const btn = document.getElementById('voice-mic-btn');
+            stopVoiceSessionPolling();
+            if (isStreaming && abortController) {
+                try { abortController.abort(); } catch (_) {}
+            }
             if (window.SmartAIVoice) {
                 window.SmartAIVoice.stopAll();
             }
             if (btn) {
                 btn.classList.remove('voice-recording');
                 btn.setAttribute('aria-pressed', 'false');
+            }
+            if (!fromRemote && activeVoiceSessionId) {
+                fetch(`/v1/voice/sessions/${encodeURIComponent(activeVoiceSessionId)}/stop`, {
+                    method: 'POST',
+                    headers: getAuthHeaders()
+                }).catch(() => {});
             }
             if (banner) banner.textContent = '';
             if (live) live.textContent = '';
@@ -3269,6 +3392,18 @@
                 if (banner) banner.textContent = 'Voice module unavailable. Please type your prompt.';
                 return;
             }
+            if (!window.SmartAIVoice.isSttSupported()) {
+                if (banner) banner.textContent = 'Voice input is not supported in this browser (requires Chrome/Edge/Safari). Please type your prompt below.';
+                window.SmartAIVoice.setState('error', 'unsupported');
+                return;
+            }
+            if (activeVoiceSessionId) {
+                fetch(`/v1/voice/sessions/${encodeURIComponent(activeVoiceSessionId)}/activate`, {
+                    method: 'POST',
+                    headers: getAuthHeaders()
+                }).catch(() => {});
+                startVoiceSessionPolling();
+            }
             window.SmartAIVoice.setContinuous(true);
             window.SmartAIVoice.startListening({
                 langCode: currentLanguage,
@@ -3277,13 +3412,18 @@
                         btn.classList.toggle('voice-recording', rec);
                         btn.setAttribute('aria-pressed', String(rec));
                     }
-                    if (banner) banner.textContent = rec ? '● Listening... Speak now (click Stop or Mic to stop)' : '';
+                    if (banner && rec) {
+                        banner.textContent = '● Listening... Speak now (click Stop or Mic to stop)';
+                    } else if (banner && !rec && window.SmartAIVoice.getState() === 'idle') {
+                        banner.textContent = '';
+                    }
                 },
                 onResult: (transcript, isFinal) => {
                     if (live) live.textContent = (isFinal ? '✔ ' : '… ') + transcript;
                     const input = document.getElementById('user-prompt');
                     if (input) {
                         input.value = transcript;
+                        try { localStorage.setItem('smartai_prompt_draft', transcript); } catch (_) {}
                         autoResizeTextarea(input);
                     }
                 },
@@ -3293,7 +3433,10 @@
                     }
                 },
                 onError: (msg) => {
-                    if (banner) banner.textContent = msg;
+                    if (banner) {
+                        banner.style.color = '#fca5a5';
+                        banner.textContent = msg;
+                    }
                 }
             });
         }
@@ -3314,9 +3457,44 @@
             if (voiceLangSel && (currentLanguage === 'en' || currentLanguage === 'hi')) {
                 voiceLangSel.value = currentLanguage;
             }
+            const speedSel = document.getElementById('voice-speed-select');
+            if (speedSel) {
+                speedSel.value = String(window.SmartAIVoice.getRate());
+            }
             populateVoiceList();
             if (window.speechSynthesis && 'onvoiceschanged' in window.speechSynthesis) {
                 window.speechSynthesis.onvoiceschanged = populateVoiceList;
+            }
+            // Restore any preserved draft from a prior cold-start interruption
+            try {
+                const savedDraft = localStorage.getItem('smartai_prompt_draft');
+                const input = document.getElementById('user-prompt');
+                if (savedDraft && input && !input.value.trim()) {
+                    input.value = savedDraft;
+                    autoResizeTextarea(input);
+                }
+            } catch (_) {}
+            // Handle CLI /voice launch params (no API key in URL)
+            const params = new URLSearchParams(window.location.search);
+            if (params.get('voice') === '1') {
+                const reqLang = params.get('lang');
+                if (reqLang === 'en' || reqLang === 'hi') {
+                    setVoiceLanguage(reqLang);
+                }
+                activeVoiceSessionId = (params.get('voice_session') || '').trim();
+                const voiceBar = document.getElementById('voice-controls-bar');
+                if (voiceBar) {
+                    voiceBar.style.borderColor = 'rgba(16,185,129,0.6)';
+                    voiceBar.style.boxShadow = '0 0 0 1px rgba(16,185,129,0.25)';
+                }
+                const banner = document.getElementById('voice-status-banner');
+                if (banner) {
+                    banner.style.color = '#6ee7b7';
+                    banner.textContent = '🎙️ Voice interface ready — click the Mic button below to confirm microphone permission in your browser.';
+                }
+                if (activeVoiceSessionId) {
+                    startVoiceSessionPolling();
+                }
             }
             // Sync initial TTS button state (enabled by default for voice mode)
             const btn = document.getElementById('tts-toggle-btn');

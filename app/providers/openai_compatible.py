@@ -105,16 +105,19 @@ class OpenAICompatibleAdapter(BaseProviderAdapter):
         if response.status_code == 401 or response.status_code == 403:
             raise ProviderAuthError("Provider rejected authentication credentials")
         elif response.status_code == 429:
-            retry_after_hdr = response.headers.get("Retry-After")
-            retry_after_s: Optional[float] = None
-            if retry_after_hdr:
-                try:
-                    retry_after_s = float(retry_after_hdr)
-                except ValueError:
-                    retry_after_s = None
+            from app.domain.retry import parse_retry_after
+
+            retry_after_s = parse_retry_after(response.headers.get("Retry-After"))
             raise RateLimitError("Provider rate limit reached", retry_after_s=retry_after_s)
         elif response.status_code >= 500:
-            raise ProviderServerError(f"Provider returned 5xx server error ({response.status_code})")
+            from app.domain.retry import parse_retry_after
+
+            retry_after_s = parse_retry_after(response.headers.get("Retry-After"))
+            raise ProviderServerError(
+                f"Provider returned {response.status_code} server error",
+                status_code=response.status_code,
+                retry_after_s=retry_after_s,
+            )
         elif response.status_code >= 400:
             raise InvalidRequestError(f"Provider rejected request payload: {response.text[:200]}")
 

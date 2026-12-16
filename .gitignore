@@ -12,3 +12,4 @@ build/
 .env
 .vscode/
 .smartai/
+.env
