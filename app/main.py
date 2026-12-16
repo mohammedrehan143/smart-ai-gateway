@@ -21,6 +21,7 @@ from app.api.v1.chat import router as chat_router
 from app.api.v1.cockpit import router as cockpit_router
 from app.api.v1.credentials import router as credentials_router
 from app.api.v1.models import router as models_router
+from app.api.v1.orchestration import router as orchestration_router
 from app.api.v1.routing import router as routing_router
 from app.core.config import settings
 from app.core.errors import GatewayError
@@ -49,6 +50,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     logger.info("Database initialized successfully.")
     yield
     logger.info("Shutting down Smart AI Gateway...")
+    try:
+        from agents.provider_manager import default_provider_manager
+
+        await default_provider_manager.aclose()
+    except Exception:
+        pass
 
 
 app = FastAPI(
@@ -198,6 +205,7 @@ app.include_router(credentials_router)
 app.include_router(budgets_router)
 app.include_router(agentic_router)
 app.include_router(agents_gateway_router)
+app.include_router(orchestration_router)
 app.include_router(cockpit_router)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"

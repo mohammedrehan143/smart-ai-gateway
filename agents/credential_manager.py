@@ -150,7 +150,7 @@ class CredentialManager:
                         user_id="default_user",
                         agent_type="weak",
                         provider="mock",
-                        encrypted_key=self.crypto.encrypt("mock_weak_key_default"),
+                        encrypted_key=encrypt_secret("mock_weak_key_default"),
                         model_id="mock-cheap",
                         is_enabled=True,
                         created_at=time.time(),
@@ -345,6 +345,16 @@ class CredentialManager:
                         provider="openai",
                         api_key=openai_key,
                         model_id="gpt-4o",
+                    )
+                gemini_key = (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+                if len(gemini_key) >= 8:
+                    return self.store_agent_config(
+                        user_id="default_user",
+                        agent_type="strong",
+                        provider="google",
+                        api_key=gemini_key,
+                        model_id="gemini-2.5-pro",
+                        base_url="https://generativelanguage.googleapis.com/v1beta/openai",
                     )
                 if (
                     is_mock_mode_explicitly_enabled()

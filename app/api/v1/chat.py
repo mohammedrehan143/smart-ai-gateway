@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import time
 from typing import Optional, Union
@@ -109,7 +108,6 @@ async def create_chat_completion(
                         ],
                     }
                     yield f"data: {json.dumps(chunk_data)}\n\n"
-                    await asyncio.sleep(0.015)
 
             final_data = {
                 "id": completion.id,

@@ -393,3 +393,59 @@ class GatewayClient:
                                 continue
         except httpx.ConnectError as exc:
             raise GatewayConnectionError(f"Cannot connect to Gateway at {self.base_url}: {exc}") from exc
+
+    # ------------------------------------------------------------------
+    # Orchestration Engine Client Methods (/api/v1/orchestration)
+    # ------------------------------------------------------------------
+    def _orch_request(self, method: str, path: str, json_body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        url = f"{self.base_url}/api/v1/orchestration{path}"
+        try:
+            with httpx.Client(timeout=self.timeout) as client:
+                resp = client.request(method, url, headers=self._headers(), json=json_body)
+                self._handle_response_error(resp)
+                return resp.json()
+        except httpx.ConnectError as exc:
+            raise GatewayConnectionError(f"Cannot connect to Gateway at {self.base_url}: {exc}") from exc
+
+    def orchestrate_plan(self, objective: str, max_budget_usd: float = 2.0) -> Dict[str, Any]:
+        return self._orch_request("POST", "/plan", {"objective": objective, "max_budget_usd": max_budget_usd})
+
+    def orchestrate_execute(
+        self,
+        objective: str,
+        user_preference: str = "balanced",
+        max_budget_usd: float = 2.0,
+    ) -> Dict[str, Any]:
+        return self._orch_request(
+            "POST",
+            "/execute",
+            {
+                "objective": objective,
+                "user_preference": user_preference,
+                "max_budget_usd": max_budget_usd,
+            },
+        )
+
+    def orchestrate_list_workflows(self, limit: int = 20, offset: int = 0) -> Dict[str, Any]:
+        return self._orch_request("GET", f"/workflows?limit={limit}&offset={offset}")
+
+    def orchestrate_inspect(self, workflow_id: str) -> Dict[str, Any]:
+        return self._orch_request("GET", f"/workflows/{workflow_id}")
+
+    def orchestrate_trace(self, workflow_id: str) -> Dict[str, Any]:
+        return self._orch_request("GET", f"/workflows/{workflow_id}/trace")
+
+    def orchestrate_cancel(self, workflow_id: str) -> Dict[str, Any]:
+        return self._orch_request("POST", f"/workflows/{workflow_id}/cancel")
+
+    def orchestrate_resume(self, workflow_id: str) -> Dict[str, Any]:
+        return self._orch_request("POST", f"/workflows/{workflow_id}/resume")
+
+    def orchestrate_approve(self, workflow_id: str, note: Optional[str] = None) -> Dict[str, Any]:
+        return self._orch_request("POST", f"/workflows/{workflow_id}/approve", {"note": note})
+
+    def orchestrate_reject(self, workflow_id: str, note: Optional[str] = None) -> Dict[str, Any]:
+        return self._orch_request("POST", f"/workflows/{workflow_id}/reject", {"note": note})
+
+    def orchestrate_agents(self) -> Dict[str, Any]:
+        return self._orch_request("GET", "/agents")

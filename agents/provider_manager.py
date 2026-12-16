@@ -57,14 +57,44 @@ class ProviderManager:
         self.default_timeout_s = default_timeout_s
         self._client: Optional[httpx.AsyncClient] = None
 
-    def _get_http_client(self, timeout: float) -> httpx.AsyncClient:
+    def _get_http_client(self, timeout: Optional[float] = None) -> httpx.AsyncClient:
         """Returns or creates a pooled AsyncClient with connection reuse and keep-alive."""
         if self._client is None or self._client.is_closed:
             self._client = httpx.AsyncClient(
-                timeout=timeout,
-                limits=httpx.Limits(max_keepalive_connections=20, max_connections=100),
+                timeout=timeout or self.default_timeout_s,
+                limits=httpx.Limits(max_keepalive_connections=20, max_connections=100, keepalive_expiry=60.0),
             )
         return self._client
+
+    @staticmethod
+    def _supports_reasoning_effort(provider: str, model_id: str) -> bool:
+        """Returns True only for models known to accept the OpenAI reasoning_effort parameter."""
+        m = model_id.lower().strip()
+        p = provider.lower().strip()
+        if m.startswith(("o1", "o3", "o4", "gpt-5")):
+            return True
+        if "gpt-oss" in m or "openai/" in m or "deepseek-r1" in m or "qwq" in m:
+            return True
+        if p in ("google", "gemini") and (m.startswith("gemini-2.5-") or m.startswith("gemini-3-")):
+            return True
+        return False
+
+    @staticmethod
+    def _extract_message_content(message: Dict[str, Any]) -> str:
+        """Safely extracts text content from string or multimodal list-of-parts responses."""
+        raw = message.get("content")
+        if raw is None:
+            return ""
+        if isinstance(raw, list):
+            parts = []
+            for item in raw:
+                if isinstance(item, dict):
+                    if item.get("text"):
+                        parts.append(str(item["text"]))
+                elif isinstance(item, str):
+                    parts.append(item)
+            return "".join(parts)
+        return str(raw)
 
     async def aclose(self) -> None:
         if self._client and not self._client.is_closed:
@@ -117,7 +147,12 @@ class ProviderManager:
             raise ProviderAuthError(f"Authentication failed for {provider}: {err_text}")
         elif status == 429:
             retry_after = response.headers.get("Retry-After")
-            retry_s = float(retry_after) if retry_after and retry_after.isdigit() else 2.0
+            retry_s = 2.0
+            if retry_after:
+                try:
+                    retry_s = float(retry_after)
+                except ValueError:
+                    retry_s = 2.0
             raise RateLimitError(f"Rate limit exceeded for {provider}: {err_text}", retry_after_s=retry_s)
         elif status == 404:
             raise InvalidRequestError(f"Model or endpoint not found on {provider}: {err_text}")
@@ -300,7 +335,12 @@ class ProviderManager:
         if tools:
             payload["tools"] = tools
 
-        eff = reasoning_effort or ("high" if is_modern_or_reasoning else None)
+        eff = (
+            reasoning_effort
+            if (reasoning_effort and reasoning_effort != "none" and self._supports_reasoning_effort(provider, model_id))
+            else ("high" if is_modern_or_reasoning else None)
+        )
+
         if is_modern_or_reasoning:
             payload["max_completion_tokens"] = max_tokens
             if eff:
@@ -316,14 +356,25 @@ class ProviderManager:
 
         client = self._get_http_client(timeout)
         try:
-            response = await client.post(url, json=payload, headers=headers)
-            if response.status_code == 400 and (
-                "max_completion_tokens" in response.text or "max_tokens" in response.text
-            ):
-                if "max_tokens" in payload:
-                    payload.pop("max_tokens", None)
-                    payload["max_completion_tokens"] = max_tokens
-                    response = await client.post(url, json=payload, headers=headers)
+            response = await client.post(url, json=payload, headers=headers, timeout=timeout)
+            if response.status_code == 400:
+                err_lower = response.text.lower()
+                retried_400 = False
+                if "reasoning_effort" in err_lower and "reasoning_effort" in payload:
+                    payload.pop("reasoning_effort", None)
+                    eff = None
+                    retried_400 = True
+                if "max_completion_tokens" in err_lower or "max_tokens" in err_lower:
+                    if "max_tokens" in payload:
+                        payload.pop("max_tokens", None)
+                        payload["max_completion_tokens"] = max_tokens
+                        retried_400 = True
+                    elif "max_completion_tokens" in payload:
+                        payload.pop("max_completion_tokens", None)
+                        payload["max_tokens"] = max_tokens
+                        retried_400 = True
+                if retried_400:
+                    response = await client.post(url, json=payload, headers=headers, timeout=timeout)
         except httpx.TimeoutException as te:
             raise RequestTimeoutError(f"Request to {provider} timed out after {timeout}s") from te
         except httpx.RequestError as re:
@@ -337,7 +388,7 @@ class ProviderManager:
             raise ProviderServerError(f"Malformed response from {provider}: no choices array returned")
 
         first_msg = choices[0].get("message", {})
-        raw_content = first_msg.get("content") or ""
+        raw_content = self._extract_message_content(first_msg)
         content = sanitize_llm_response(raw_content)
         finish_reason = choices[0].get("finish_reason", "stop")
         tool_calls = first_msg.get("tool_calls")
@@ -467,9 +518,10 @@ class ProviderManager:
             "messages": formatted_messages,
             "stream": True,
         }
+
         if is_modern_or_reasoning:
             payload["max_completion_tokens"] = max_tokens
-            if "gpt-oss" in model_id.lower() or "openai/" in model_id.lower():
+            if self._supports_reasoning_effort(p, model_id):
                 payload["reasoning_effort"] = "medium"
             if temperature is not None:
                 payload["temperature"] = temperature
@@ -478,9 +530,29 @@ class ProviderManager:
             if temperature is not None:
                 payload["temperature"] = temperature
 
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            async with client.stream("POST", url, json=payload, headers=headers) as resp:
-                self._handle_error_response(resp, p)
+        client = self._get_http_client(timeout)
+        for attempt in range(2):
+            async with client.stream("POST", url, json=payload, headers=headers, timeout=timeout) as resp:
+                if not resp.is_success:
+                    await resp.aread()
+                    if attempt == 0 and resp.status_code == 400:
+                        err_lower = resp.text.lower()
+                        retried_400 = False
+                        if "reasoning_effort" in err_lower and "reasoning_effort" in payload:
+                            payload.pop("reasoning_effort", None)
+                            retried_400 = True
+                        if "max_completion_tokens" in err_lower or "max_tokens" in err_lower:
+                            if "max_tokens" in payload:
+                                payload.pop("max_tokens", None)
+                                payload["max_completion_tokens"] = max_tokens
+                                retried_400 = True
+                            elif "max_completion_tokens" in payload:
+                                payload.pop("max_completion_tokens", None)
+                                payload["max_tokens"] = max_tokens
+                                retried_400 = True
+                        if retried_400:
+                            continue
+                    self._handle_error_response(resp, p)
                 async for line in resp.aiter_lines():
                     if not line or not line.strip():
                         continue
@@ -501,6 +573,7 @@ class ProviderManager:
                             yield chunk
                         except json.JSONDecodeError:
                             continue
+                break
 
 
 # Global singleton instance

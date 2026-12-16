@@ -98,8 +98,9 @@ class DynamicProviderAdapter(BaseProviderAdapter):
     def _resolve_adapter(self, model_alias: str, user_id: Optional[str] = None) -> BaseProviderAdapter:
         effective_user_id = user_id or "default_user"
         meta = registry.get_model(model_alias)
-        tier = meta.tier if meta else ("cheap" if "cheap" in model_alias else "strong")
-        provider_name = meta.provider if meta else "openai"
+        tier = meta.tier if meta else ("cheap" if ("cheap" in model_alias.lower() or "flash" in model_alias.lower()) else "strong")
+        provider_name = meta.provider if meta else ("google" if "gemini" in model_alias.lower() else "openai")
+        cfg = None
 
         # 1. User BYOK Credentials Priority: Check Dual-Agent Configuration from CredentialManager
         try:
@@ -123,15 +124,24 @@ class DynamicProviderAdapter(BaseProviderAdapter):
 
         # 2. User BYOK Credentials Priority: Check BYOK Manager for direct user provider key
         if user_id:
-            user_key = default_byok_manager.get_plaintext_key(user_id, provider_name)
-            if user_key and _is_real_key(user_key):
-                user_base_url = default_byok_manager.get_base_url(user_id, provider_name) or settings.PROVIDER_BASE_URL
-                return RealAgentAdapter(
-                    provider=provider_name,
-                    api_key=user_key,
-                    model_id=model_alias,
-                    base_url=user_base_url,
-                )
+            byok_providers = [provider_name]
+            if provider_name == "google":
+                byok_providers.append("gemini")
+            elif provider_name == "gemini":
+                byok_providers.append("google")
+            for bp in byok_providers:
+                user_key = default_byok_manager.get_plaintext_key(user_id, bp)
+                if user_key and _is_real_key(user_key):
+                    from agents.provider_manager import PROVIDER_DEFAULT_BASE_URLS
+
+                    default_url = PROVIDER_DEFAULT_BASE_URLS.get(bp.lower(), settings.PROVIDER_BASE_URL)
+                    user_base_url = default_byok_manager.get_base_url(user_id, bp) or default_url
+                    return RealAgentAdapter(
+                        provider=bp,
+                        api_key=user_key,
+                        model_id=model_alias,
+                        base_url=user_base_url,
+                    )
 
         # 3. Environment variables (Only in development/local mode, or system admin)
         # In production mode, tenant requests must NEVER silently fall back to shared server credentials!
@@ -141,7 +151,17 @@ class DynamicProviderAdapter(BaseProviderAdapter):
                 f"Please register your API key at POST /v1/credentials before sending inference requests."
             )
 
+        gemini_env_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+        is_gemini_target = provider_name in ("google", "gemini") or "gemini" in model_alias.lower()
+
         if tier == "cheap":
+            if is_gemini_target and _is_real_key(gemini_env_key):
+                return RealAgentAdapter(
+                    provider="google",
+                    api_key=gemini_env_key,
+                    model_id=model_alias if "gemini" in model_alias.lower() else "gemini-2.5-flash",
+                    base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+                )
             groq_env_key = os.environ.get("GROQ_API_KEY")
             if _is_real_key(groq_env_key):
                 return RealAgentAdapter(
@@ -157,6 +177,13 @@ class DynamicProviderAdapter(BaseProviderAdapter):
                     api_key=openai_env_key,
                     model_id="gpt-4o-mini",
                 )
+            if _is_real_key(gemini_env_key):
+                return RealAgentAdapter(
+                    provider="google",
+                    api_key=gemini_env_key,
+                    model_id="gemini-2.5-flash",
+                    base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+                )
             cheap_key = settings.CHEAP_PROVIDER_API_KEY or settings.PROVIDER_API_KEY
             if cheap_key and _is_real_key(cheap_key):
                 return OpenAICompatibleAdapter(
@@ -164,16 +191,29 @@ class DynamicProviderAdapter(BaseProviderAdapter):
                     base_url=settings.CHEAP_PROVIDER_BASE_URL or settings.PROVIDER_BASE_URL,
                 )
         else:
-            # Strong tier strictly uses OpenAI or configured strong provider keys.
-            # It NEVER borrows Weak Agent's GROQ_API_KEY.
+            # Strong tier strictly uses configured strong provider credentials (never Weak Agent's GROQ_API_KEY).
+            if is_gemini_target and _is_real_key(gemini_env_key):
+                return RealAgentAdapter(
+                    provider="google",
+                    api_key=gemini_env_key,
+                    model_id=model_alias if "gemini" in model_alias.lower() else "gemini-2.5-pro",
+                    base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+                )
             openai_env_key = os.environ.get("OPENAI_API_KEY")
             if _is_real_key(openai_env_key):
                 return RealAgentAdapter(
                     provider="openai",
                     api_key=openai_env_key,
-                    model_id="gpt-4o",
+                    model_id=model_alias if provider_name == "openai" else "gpt-4o",
                 )
-            strong_key = settings.STRONG_PROVIDER_API_KEY
+            if _is_real_key(gemini_env_key):
+                return RealAgentAdapter(
+                    provider="google",
+                    api_key=gemini_env_key,
+                    model_id=model_alias if "gemini" in model_alias.lower() else "gemini-2.5-pro",
+                    base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+                )
+            strong_key = settings.STRONG_PROVIDER_API_KEY or settings.PROVIDER_API_KEY
             if strong_key and _is_real_key(strong_key):
                 return OpenAICompatibleAdapter(
                     api_key=strong_key,

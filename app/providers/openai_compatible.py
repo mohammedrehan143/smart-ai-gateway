@@ -20,6 +20,19 @@ from app.core.prompts import GATEWAY_SYSTEM_PROMPT, sanitize_llm_response
 
 logger = get_logger("providers.openai")
 
+_shared_http_client: Optional[httpx.AsyncClient] = None
+
+
+def _get_shared_client(timeout_seconds: float) -> httpx.AsyncClient:
+    """Returns a pooled AsyncClient for OpenAICompatibleAdapter to eliminate per-request TLS handshake lag."""
+    global _shared_http_client
+    if _shared_http_client is None or _shared_http_client.is_closed:
+        _shared_http_client = httpx.AsyncClient(
+            timeout=timeout_seconds,
+            limits=httpx.Limits(max_keepalive_connections=20, max_connections=100, keepalive_expiry=60.0),
+        )
+    return _shared_http_client
+
 
 class OpenAICompatibleAdapter(BaseProviderAdapter):
     """Adapter for hosted OpenAI-compatible chat completion APIs."""
@@ -80,24 +93,25 @@ class OpenAICompatibleAdapter(BaseProviderAdapter):
 
         url = f"{self.base_url}/chat/completions"
 
-        client = self._custom_client or httpx.AsyncClient(timeout=timeout_seconds)
-        should_close = self._custom_client is None
+        client = self._custom_client or _get_shared_client(timeout_seconds)
 
         try:
-            response = await client.post(url, json=payload, headers=headers)
+            response = await client.post(url, json=payload, headers=headers, timeout=timeout_seconds)
         except httpx.TimeoutException as te:
             raise RequestTimeoutError(f"Provider request timed out after {timeout_seconds}s") from te
         except httpx.RequestError as re:
             raise ProviderServerError(f"Network transport error contacting provider: {type(re).__name__}") from re
-        finally:
-            if should_close:
-                await client.aclose()
 
         if response.status_code == 401 or response.status_code == 403:
             raise ProviderAuthError("Provider rejected authentication credentials")
         elif response.status_code == 429:
             retry_after_hdr = response.headers.get("Retry-After")
-            retry_after_s = float(retry_after_hdr) if retry_after_hdr and retry_after_hdr.isdigit() else None
+            retry_after_s: Optional[float] = None
+            if retry_after_hdr:
+                try:
+                    retry_after_s = float(retry_after_hdr)
+                except ValueError:
+                    retry_after_s = None
             raise RateLimitError("Provider rate limit reached", retry_after_s=retry_after_s)
         elif response.status_code >= 500:
             raise ProviderServerError(f"Provider returned 5xx server error ({response.status_code})")

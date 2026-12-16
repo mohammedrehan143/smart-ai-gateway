@@ -651,7 +651,7 @@ class ExecutionEngine:
 
         elapsed_ms = int((time.time() - start_time) * 1000)
         completion_tokens_est = max(1, len(full_content.split()))
-        cost = agent_obj.calculate_cost(prompt_tokens_est, completion_tokens_est, chosen_agent_type)
+        cost = agent_obj.calculate_cost(prompt_tokens_est, completion_tokens_est, actual_mod)
 
         final_event = {
             "type": "done",

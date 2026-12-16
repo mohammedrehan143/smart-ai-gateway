@@ -369,7 +369,7 @@ class ChatOrchestrator:
                                     messages=domain_messages,
                                     parameters=params,
                                     model_alias=current_model,
-                                    timeout_seconds=min(10.0, deadline.remaining_seconds),
+                                    timeout_seconds=deadline.remaining_seconds,
                                     tools=request.tools,
                                     user_id=user_id,
                                 )
@@ -378,7 +378,7 @@ class ChatOrchestrator:
                                     messages=domain_messages,
                                     parameters=params,
                                     model_alias=current_model,
-                                    timeout_seconds=min(10.0, deadline.remaining_seconds),
+                                    timeout_seconds=deadline.remaining_seconds,
                                     tools=request.tools,
                                 )
                         final_model_alias = current_model
