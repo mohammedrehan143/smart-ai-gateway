@@ -356,7 +356,7 @@ class CredentialManager:
                         agent_type="strong",
                         provider="google",
                         api_key=gemini_key,
-                        model_id="gemini-2.5-pro",
+                        model_id="gemini-3.8-flash",
                         base_url="https://generativelanguage.googleapis.com/v1beta/openai",
                     )
                 if (

@@ -2260,7 +2260,7 @@
                 tokensInput.value = agent === 'weak' ? '1024' : '2048';
                 baseInput.placeholder = 'https://api.openai.com/v1';
             } else if (provider === 'google') {
-                modelInput.value = agent === 'weak' ? 'gemini-2.5-flash' : 'gemini-2.5-pro';
+                modelInput.value = 'gemini-3.8-flash';
                 baseInput.placeholder = 'https://generativelanguage.googleapis.com/v1beta/openai';
             } else if (provider === 'anthropic') {
                 modelInput.value = agent === 'weak' ? 'claude-3-haiku-20240307' : 'claude-3-5-sonnet-20241022';
@@ -2594,7 +2594,7 @@
             const api_key = document.getElementById(`${agent}-key`).value.trim();
             let model_id = document.getElementById(`${agent}-model`).value.trim();
             if (!model_id && provider === 'google') {
-                model_id = agent === 'weak' ? 'gemini-2.5-flash' : 'gemini-2.5-pro';
+                model_id = 'gemini-3.8-flash';
                 document.getElementById(`${agent}-model`).value = model_id;
             }
             const base_url = document.getElementById(`${agent}-base-url`).value.trim() || null;

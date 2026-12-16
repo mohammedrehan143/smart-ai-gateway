@@ -184,7 +184,7 @@ class DynamicProviderAdapter(BaseProviderAdapter):
                 return RealAgentAdapter(
                     provider="google",
                     api_key=gemini_env_key,
-                    model_id="gemini-2.5-flash",
+                    model_id="gemini-3.8-flash",
                     base_url="https://generativelanguage.googleapis.com/v1beta/openai",
                 )
             cheap_key = settings.CHEAP_PROVIDER_API_KEY or settings.PROVIDER_API_KEY
@@ -199,7 +199,7 @@ class DynamicProviderAdapter(BaseProviderAdapter):
                 return RealAgentAdapter(
                     provider="google",
                     api_key=gemini_env_key,
-                    model_id=model_alias if "gemini" in model_alias.lower() else "gemini-2.5-pro",
+                    model_id=model_alias if "gemini" in model_alias.lower() else "gemini-3.8-flash",
                     base_url="https://generativelanguage.googleapis.com/v1beta/openai",
                 )
             openai_env_key = os.environ.get("OPENAI_API_KEY")
@@ -213,7 +213,7 @@ class DynamicProviderAdapter(BaseProviderAdapter):
                 return RealAgentAdapter(
                     provider="google",
                     api_key=gemini_env_key,
-                    model_id=model_alias if "gemini" in model_alias.lower() else "gemini-2.5-pro",
+                    model_id=model_alias if "gemini" in model_alias.lower() else "gemini-3.8-flash",
                     base_url="https://generativelanguage.googleapis.com/v1beta/openai",
                 )
             strong_key = settings.STRONG_PROVIDER_API_KEY or settings.PROVIDER_API_KEY

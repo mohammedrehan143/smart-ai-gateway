@@ -126,8 +126,8 @@ async def test_stream_execute_reads_error_body_without_response_not_read():
 async def test_gemini_default_model_resolution_when_omitted():
     from agents.provider_manager import resolve_provider_model_id
 
-    assert resolve_provider_model_id("google", "", "weak") == "gemini-2.5-flash"
-    assert resolve_provider_model_id("google", None, "strong") == "gemini-2.5-pro"
+    assert resolve_provider_model_id("google", "", "weak") == "gemini-3.8-flash"
+    assert resolve_provider_model_id("google", None, "strong") == "gemini-3.8-flash"
     assert resolve_provider_model_id("gemini", "models/gemini-2.5-flash") == "gemini-2.5-flash"
 
     seen_models = []
@@ -150,7 +150,7 @@ async def test_gemini_default_model_resolution_when_omitted():
     try:
         res = await pm.test_connection(provider="google", api_key="AIzaSyTestKey123", model_id="", agent_type="strong")
         assert res["success"] is True
-        assert seen_models == ["gemini-2.5-pro"]
+        assert seen_models == ["gemini-3.8-flash"]
     finally:
         await pm.aclose()
 
@@ -204,7 +204,8 @@ async def test_google_timeout_retry_and_non_retryable_errors():
     bad_attempts = {"count": 0}
 
     async def invalid_model_handler(request: httpx.Request) -> httpx.Response:
-        bad_attempts["count"] += 1
+        if "/chat/completions" in request.url.path:
+            bad_attempts["count"] += 1
         return httpx.Response(404, json={"error": {"message": "Model not found"}})
 
     pm2 = ProviderManager()
@@ -463,3 +464,61 @@ async def test_gemini_api_key_sanitization_and_auth_error_mapping():
         assert attempts["count"] == 1
     finally:
         await pm2.aclose()
+
+
+@pytest.mark.asyncio
+async def test_gemini_execute_auto_recovers_from_retired_25_pro_404():
+    seen_models = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        if request.url.path.endswith("/v1beta/models"):
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {
+                            "name": "models/gemini-3.8-flash",
+                            "displayName": "Gemini 3.8 Flash",
+                            "supportedGenerationMethods": ["generateContent"],
+                        }
+                    ]
+                },
+            )
+
+        payload = json.loads(request.content.decode("utf-8"))
+        seen_models.append(payload["model"])
+        if payload["model"] == "gemini-2.5-pro":
+            return httpx.Response(
+                404,
+                json={
+                    "error": {
+                        "code": 404,
+                        "message": "This model models/gemini-2.5-pro is no longer available to new users.",
+                        "status": "NOT_FOUND",
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "def binary_search(arr, x): ..."}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30},
+            },
+        )
+
+    pm = ProviderManager()
+    pm._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        res = await pm.execute(
+            provider="google",
+            api_key="AIzaSyValidKey123",
+            model_id="gemini-2.5-pro",
+            messages=[{"role": "user", "content": "write a binary search program"}],
+        )
+        assert "binary_search" in res.content
+        assert res.model == "gemini-3.8-flash"
+        assert seen_models == ["gemini-2.5-pro", "gemini-3.8-flash"]
+    finally:
+        await pm.aclose()

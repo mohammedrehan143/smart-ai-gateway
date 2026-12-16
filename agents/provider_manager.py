@@ -64,8 +64,8 @@ def select_preferred_gemini_model(available_ids: List[str], agent_type: Optional
     available_set = set(available_ids)
     if agent_type == "strong":
         preference_order = [
-            "gemini-2.5-pro",
             "gemini-3.8-flash",
+            "gemini-2.5-pro",
             "gemini-2.5-flash",
             "gemini-2.0-flash",
             "gemini-1.5-pro",
@@ -87,8 +87,8 @@ def select_preferred_gemini_model(available_ids: List[str], agent_type: Optional
 PROVIDER_DEFAULT_MODELS = {
     "openai": {"weak": "gpt-4o-mini", "strong": "gpt-4o"},
     "groq": {"weak": "llama-3.1-8b-instant", "strong": "llama-3.3-70b-versatile"},
-    "google": {"weak": "gemini-2.5-flash", "strong": "gemini-2.5-pro"},
-    "gemini": {"weak": "gemini-2.5-flash", "strong": "gemini-2.5-pro"},
+    "google": {"weak": "gemini-3.8-flash", "strong": "gemini-3.8-flash"},
+    "gemini": {"weak": "gemini-3.8-flash", "strong": "gemini-3.8-flash"},
     "anthropic": {"weak": "claude-3-haiku-20240307", "strong": "claude-3-5-sonnet-20241022"},
     "mock": {"weak": "mock-cheap", "strong": "mock-strong"},
 }
@@ -438,7 +438,7 @@ class ProviderManager:
                 pass
 
         test_messages = [{"role": "user", "content": "Ping"}]
-        probe_timeout = timeout_seconds or settings.get_provider_timeout(provider)
+        probe_timeout = timeout_seconds or 20.0
         try:
             res = await self.execute(
                 provider=provider,
@@ -449,14 +449,17 @@ class ProviderManager:
                 max_tokens=5,
                 base_url=base_url,
                 timeout_seconds=probe_timeout,
+                max_attempts=1,
+                reasoning_effort="none",
             )
             elapsed_ms = int((time.time() - start) * 1000)
+            actual_model = res.model or resolved_model
             return {
                 "success": True,
                 "latency_ms": elapsed_ms,
-                "message": f"Successfully verified connection to {provider} ({resolved_model})",
+                "message": f"Successfully verified connection to {provider} ({actual_model})",
                 "sample_response": res.content[:60],
-                "model_id": resolved_model,
+                "model_id": actual_model,
             }
         except InvalidRequestError as exc:
             # On model-not-found / unsupported error for Gemini, force-refresh ListModels and retry once
@@ -476,6 +479,8 @@ class ProviderManager:
                             max_tokens=5,
                             base_url=base_url,
                             timeout_seconds=probe_timeout,
+                            max_attempts=1,
+                            reasoning_effort="none",
                         )
                         elapsed_ms = int((time.time() - start) * 1000)
                         return {
@@ -552,6 +557,36 @@ class ProviderManager:
                 return resp
             except Exception as exc:
                 last_exception = exc
+                # Auto-recover from retired/unavailable Gemini model (404 / NOT_FOUND) via ListModels
+                if (
+                    p in ("google", "gemini")
+                    and isinstance(exc, InvalidRequestError)
+                    and any(
+                        tok in str(exc).lower()
+                        for tok in ("not found", "no longer available", "not supported for generatecontent")
+                    )
+                ):
+                    try:
+                        discovered = await self.discover_models(p, api_key, base_url=base_url, force_refresh=True)
+                        recovered_model = select_preferred_gemini_model(discovered["model_ids"])
+                        if recovered_model != model_id:
+                            resp = await self._execute_single_attempt(
+                                provider=p,
+                                api_key=api_key,
+                                model_id=recovered_model,
+                                messages=messages,
+                                temperature=temperature,
+                                max_tokens=max_tokens,
+                                base_url=base_url,
+                                timeout_seconds=eff_timeout,
+                                reasoning_effort=reasoning_effort,
+                                tools=tools,
+                            )
+                            default_circuit_registry.record_outcome(recovered_model, success=True)
+                            return resp
+                    except Exception:
+                        pass
+
                 is_retryable = is_retryable_error(exc) or isinstance(exc, (httpx.TimeoutException, httpx.RequestError))
                 if not is_retryable or attempt >= attempts_limit:
                     if getattr(exc, "status_code", None) == 404 or isinstance(exc, InvalidRequestError):
@@ -660,7 +695,7 @@ class ProviderManager:
         eff = (
             reasoning_effort
             if (reasoning_effort and reasoning_effort != "none" and self._supports_reasoning_effort(provider, model_id))
-            else ("high" if is_modern_or_reasoning else None)
+            else ("high" if is_modern_or_reasoning and max_tokens > 16 else None)
         )
 
         if is_modern_or_reasoning:
