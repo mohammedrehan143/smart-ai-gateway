@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import py_compile
 import re
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -48,21 +50,76 @@ class WorkspaceFilesystem:
         cwd: Optional[Path | str] = None,
         snapshot: bool = True,
     ) -> Tuple[bool, str]:
-        """Creates or overwrites a file with content, verifying the write on disk."""
+        """Atomically creates or overwrites a file with backup, read-back verification, and Python syntax check."""
         try:
+            if not path or not str(path).strip():
+                return False, "Invalid destination path: path cannot be empty."
+            if content is None or not isinstance(content, str):
+                return False, f"Invalid content for '{path}': content must be a string."
+
             resolved = self._resolve(path, cwd)
-            # Create snapshot if file exists
-            if snapshot and resolved.is_file():
-                self.history.snapshot(resolved, description="pre-write snapshot")
+            if resolved.exists() and resolved.is_dir():
+                return False, f"Invalid destination path '{path}': target is a directory."
+
+            existed_before = resolved.is_file()
+            prior_bytes: Optional[bytes] = None
+            if existed_before:
+                prior_size = resolved.stat().st_size
+                if prior_size > 0 and not content.strip():
+                    return False, f"Refusing to overwrite non-empty file '{path}' with empty content."
+                prior_bytes = resolved.read_bytes()
+                if snapshot:
+                    self.history.snapshot(resolved, description="pre-write backup")
 
             resolved.parent.mkdir(parents=True, exist_ok=True)
-            resolved.write_text(content, encoding="utf-8")
+
+            # Atomic write via temporary file in the same directory
+            fd, tmp_name = tempfile.mkstemp(prefix=".smartai_tmp_", dir=str(resolved.parent))
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+                    handle.write(content)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp_path, resolved)
+            finally:
+                if tmp_path.exists():
+                    try:
+                        tmp_path.unlink()
+                    except OSError:
+                        pass
 
             if not resolved.exists():
                 return False, f"Verification failed: file '{path}' not found on disk after write."
 
+            # Read-back verification
+            read_back = resolved.read_text(encoding="utf-8")
+            if read_back != content:
+                if prior_bytes is not None:
+                    resolved.write_bytes(prior_bytes)
+                return False, f"Verification failed: read-back contents of '{path}' did not match intended content."
+
+            syntax_note = ""
+            if resolved.suffix.lower() == ".py":
+                try:
+                    py_compile.compile(str(resolved), doraise=True)
+                    syntax_note = ", py_compile ok"
+                except py_compile.PyCompileError as py_err:
+                    # Restore backup on syntax failure
+                    if prior_bytes is not None:
+                        resolved.write_bytes(prior_bytes)
+                    else:
+                        try:
+                            resolved.unlink()
+                        except OSError:
+                            pass
+                    return (
+                        False,
+                        f"Python syntax validation failed for '{path}': {py_err}. Original file preserved.",
+                    )
+
             size = resolved.stat().st_size
-            return True, f"Successfully created {path} ({size} bytes)"
+            return True, f"Successfully created {path} ({size} bytes, verified{syntax_note})"
         except Exception as exc:
             return False, f"Failed to write file '{path}': {exc}"
 

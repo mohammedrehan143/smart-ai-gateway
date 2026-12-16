@@ -231,12 +231,20 @@ def test_user_scenario_login_page_creation(tmp_path, monkeypatch):
     target_file = tmp_path / "login.html"
 
     def mock_chat(self, messages, tools=None, policy="adaptive", temperature=0.2, **kwargs):
-        # Model responds with markdown code block
+        if any(m.get("role") == "user" and "Result of write_file" in str(m.get("content")) for m in messages):
+            return {
+                "choices": [{"message": {"content": "Created login.html.", "tool_calls": None}}],
+                "routing": {"tier": "cheap", "policy": policy},
+                "usage": {"total_tokens": 20},
+            }
         return {
             "choices": [
                 {
                     "message": {
-                        "content": "Here is the login page.\n\n```html\n<!DOCTYPE html>\n<html>\n<body><h1>Login</h1></body>\n</html>\n```",
+                        "content": (
+                            '```action:write_file\n{"path": "login.html", '
+                            '"content": "<!DOCTYPE html>\\n<html>\\n<body><h1>Login</h1></body>\\n</html>\\n"}\n```'
+                        ),
                         "tool_calls": None,
                     }
                 }

@@ -7,11 +7,11 @@ import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from rich.panel import Panel
 from rich.table import Table
 
-from smart_ai_cli.client import AuthenticationError, GatewayClient, GatewayClientError
+from smart_ai_cli.client import AuthenticationError, GatewayClient, GatewayClientError, RateLimitError
 from smart_ai_cli.tools import AGENT_SYSTEM_PROMPT, TOOL_DEFINITIONS, execute_tool
 from smart_ai_cli.ui import console, print_chat_metadata, print_error, print_success
 
@@ -73,128 +73,58 @@ def extract_target_filename(prompt: Optional[str], content: str) -> Optional[str
     return None
 
 
+_VALID_TOOL_NAMES = {t["function"]["name"] for t in TOOL_DEFINITIONS}
+
+
+def _is_valid_tool_call(name: str, args: Any) -> bool:
+    """Validates that an action references a registered tool with structured dict arguments."""
+    if not name or name not in _VALID_TOOL_NAMES or not isinstance(args, dict):
+        return False
+    if name == "write_file":
+        p = args.get("path")
+        c = args.get("content")
+        return isinstance(p, str) and bool(p.strip()) and isinstance(c, str)
+    if name == "edit_file":
+        return all(isinstance(args.get(k), str) for k in ("path", "target", "replacement")) and bool(
+            args.get("path", "").strip()
+        )
+    return True
+
+
 def extract_action_blocks(content: str, task_prompt: Optional[str] = None) -> List[Dict[str, Any]]:
-    """Extracts action codeblocks or synthesizes actions from code blocks and task prompt."""
+    """Extracts ONLY explicitly structured action blocks (never loose markdown, prose, or sample output)."""
+    if not content:
+        return []
     actions: List[Dict[str, Any]] = []
 
-    # 1. Standard ```action:<tool_name>\n{...}``` or ```tool:<tool_name>\n{...}```
-    pattern = r"```(?:action|tool):([a-zA-Z0-9_-]+)\s*\n([\s\S]*?)(?:```|$)"
-    matches = re.finditer(pattern, content)
-    for m in matches:
+    # 1. Explicit ```action:<tool_name>\n{...}``` or ```tool:<tool_name>\n{...}```
+    pattern = r"```(?:action|tool):([a-zA-Z0-9_-]+)\s*\n([\s\S]*?)```"
+    for m in re.finditer(pattern, content):
         tool_name = m.group(1).strip()
         raw_json = m.group(2).strip()
         try:
             args = json.loads(raw_json)
-            actions.append({"name": tool_name, "args": args, "raw": m.group(0)})
         except json.JSONDecodeError:
-            # Try regex extraction for path and content if JSON was cut off or contained unescaped quotes
-            p_m = re.search(r'"path"\s*:\s*"([^"]+)"', raw_json)
-            c_m = re.search(r'"content"\s*:\s*"([\s\S]*?)(?:"\s*\}|\Z)', raw_json)
-            if p_m and c_m:
-                content_val = c_m.group(1).replace(r"\"", '"').replace(r"\n", "\n").rstrip('"')
-                actions.append(
-                    {"name": tool_name, "args": {"path": p_m.group(1), "content": content_val}, "raw": m.group(0)}
-                )
-            else:
-                actions.append({"name": tool_name, "args": {"raw_payload": raw_json}, "raw": m.group(0)})
+            continue
+        if _is_valid_tool_call(tool_name, args):
+            actions.append({"id": None, "name": tool_name, "args": args, "native": False, "raw": m.group(0)})
 
     if actions:
         return actions
 
-    # 2. Check for ```json\n{"action": "write_file", ...}``` or direct {"path": ..., "content": ...}
-    json_block_pattern = r"```(?:json)?\s*\n([\s\S]*?)(?:```|$)"
+    # 2. Explicit ```json\n{"action": "<tool_name>", "args": {...}}``` envelope
+    json_block_pattern = r"```json\s*\n([\s\S]*?)```"
     for m in re.finditer(json_block_pattern, content):
         raw_json = m.group(1).strip()
         try:
             parsed = json.loads(raw_json)
-            if isinstance(parsed, dict):
-                if "action" in parsed and "args" in parsed:
-                    actions.append({"name": parsed["action"], "args": parsed["args"], "raw": m.group(0)})
-                elif "path" in parsed and "content" in parsed:
-                    actions.append({"name": "write_file", "args": parsed, "raw": m.group(0)})
-        except Exception:
-            pass
-
-    if actions:
-        return actions
-
-    # 3. Fallback heuristic: Extract filename(s) and markdown code block(s)
-    default_target_path = extract_target_filename(task_prompt, content)
-    ignored_langs = {"bash", "sh", "shell", "cmd", "powershell", "terminal", "zsh"}
-    ignored_names = {"node.js", "react.js", "vue.js", "next.js", "express.js", "three.js", "angular.js"}
-    seen_paths = set()
-
-    for m in re.finditer(r"```([a-zA-Z0-9_\-.:]*)\s*\n([\s\S]*?)(?:```|$)", content):
-        lang_tag = m.group(1).lower().strip()
-        code_body = m.group(2).strip()
-        if not code_body:
+        except json.JSONDecodeError:
             continue
-
-        if lang_tag.startswith("action:") or lang_tag.startswith("tool:"):
-            continue
-
-        if lang_tag in ignored_langs or (
-            not lang_tag and any(cmd in code_body for cmd in ("cd ", "npm ", "python -m http"))
-        ):
-            continue
-
-        if r"\"" in code_body:
-            code_body = code_body.replace(r"\"", '"')
-
-        # Look for filename in preceding text
-        preceding = content[max(0, m.start() - 250) : m.start()]
-        fn_match = re.search(
-            r"[`*'\"]*([a-zA-Z0-9_\-./\\]+\.(?:html?|css|js|ts|jsx|tsx|py|json|md|txt|ya?ml|sql))[`*'\"]*",
-            preceding,
-            re.IGNORECASE,
-        )
-
-        target_path = None
-        if fn_match:
-            candidate = fn_match.group(1).strip("`*'\"").rstrip(".,;:)")
-            if candidate and "." in candidate and candidate.lower() not in ignored_names:
-                target_path = candidate
-
-        if not target_path:
-            if ":" in lang_tag:
-                target_path = lang_tag.split(":", 1)[1].strip()
-            elif "." in lang_tag and lang_tag not in ignored_names:
-                target_path = lang_tag
-
-        if not target_path:
-            if "<!doctype html" in code_body.lower() or "<html" in code_body.lower() or lang_tag in ("html", "htm"):
-                target_path = (
-                    default_target_path
-                    if (default_target_path and default_target_path.endswith((".html", ".htm")))
-                    else "index.html"
-                )
-            elif lang_tag == "css":
-                target_path = "style.css"
-            elif lang_tag in ("js", "javascript"):
-                target_path = "script.js"
-            elif lang_tag in ("py", "python"):
-                target_path = "app.py"
-            elif len(actions) == 0 and default_target_path:
-                target_path = default_target_path
-
-        if target_path and target_path not in seen_paths:
-            seen_paths.add(target_path)
-            # If HTML file was truncated before closing tags, close them gracefully
-            if target_path.endswith((".html", ".htm")):
-                if "<html" in code_body.lower() and "</html>" not in code_body.lower():
-                    if "</body>" not in code_body.lower():
-                        code_body += "\n</body>"
-                    code_body += "\n</html>\n"
-
-            actions.append(
-                {
-                    "id": None,
-                    "name": "write_file",
-                    "args": {"path": target_path, "content": code_body},
-                    "native": False,
-                    "raw": m.group(0),
-                }
-            )
+        if isinstance(parsed, dict) and "action" in parsed and "args" in parsed:
+            tool_name = str(parsed["action"]).strip()
+            args = parsed["args"]
+            if _is_valid_tool_call(tool_name, args):
+                actions.append({"id": None, "name": tool_name, "args": args, "native": False, "raw": m.group(0)})
 
     return actions
 
@@ -205,6 +135,51 @@ class AutonomousAgentRunner:
     def __init__(self, client: Optional[GatewayClient] = None, max_steps: int = 8):
         self.client = client or GatewayClient()
         self.max_steps = max_steps
+
+    def _canonical_path(self, raw_path: str, work_dir: Path) -> str:
+        p = Path(raw_path)
+        return str(p.resolve() if p.is_absolute() else (work_dir / p).resolve())
+
+    def _execute_action_with_guards(
+        self,
+        act: Dict[str, Any],
+        work_dir: Path,
+        written_paths: Dict[str, str],
+        indent_str: str = "  ",
+    ) -> Tuple[bool, str]:
+        """Executes a validated tool action while blocking unintended duplicate write_file overwrites."""
+        name = act["name"]
+        args = act["args"]
+
+        if not _is_valid_tool_call(name, args):
+            msg = f"Rejected invalid or malformed tool call '{name}'."
+            console.print(f"{indent_str}[bold red]✖[/] {msg}")
+            return False, msg
+
+        if name == "write_file":
+            canon = self._canonical_path(args["path"], work_dir)
+            if canon in written_paths:
+                msg = (
+                    f"Blocked unintended duplicate write_file to '{args['path']}' in the same task. "
+                    "File is already created and verified; use edit_file for targeted changes."
+                )
+                console.print(f"{indent_str}[bold yellow]▲[/] {msg}")
+                return False, msg
+
+        args_preview = ", ".join(
+            f"{k}='{v}'" if not isinstance(v, str) or len(v) < 35 else f"{k}='{v[:32]}...'"
+            for k, v in args.items()
+        )
+        console.print(f"{indent_str}[bold yellow]⚙ Action:[/] [cyan]{name}[/]({args_preview})")
+
+        success, tool_res = execute_tool(name, args, cwd=work_dir)
+        if success:
+            console.print(f"{indent_str}[bold green]✔[/] {tool_res}")
+            if name == "write_file":
+                written_paths[self._canonical_path(args["path"], work_dir)] = args["path"]
+        else:
+            console.print(f"{indent_str}[bold red]✖[/] {tool_res}")
+        return success, tool_res
 
     def execute_task(
         self,
@@ -232,6 +207,7 @@ class AutonomousAgentRunner:
             {"role": "system", "content": AGENT_SYSTEM_PROMPT},
             {"role": "user", "content": task_prompt},
         ]
+        written_paths: Dict[str, str] = {}
 
         step = 0
         while step < self.max_steps:
@@ -284,7 +260,28 @@ class AutonomousAgentRunner:
                     hint="Run 'smartai login --key <API_KEY>' or set GATEWAY_API_KEY to authenticate with the gateway.",
                 )
                 return result
+            except RateLimitError as exc:
+                if result.files_created:
+                    result.success = True
+                    result.error = str(exc)
+                    console.print(
+                        f"\n[bold yellow]▲ Rate limit reached after creating {', '.join(result.files_created)}. "
+                        f"All created files were preserved safely on disk.[/]\n"
+                    )
+                    return result
+                result.success = False
+                result.error = str(exc)
+                print_error(f"Agent rate-limited: {exc}")
+                return result
             except GatewayClientError as exc:
+                if result.files_created:
+                    result.success = True
+                    result.error = str(exc)
+                    console.print(
+                        f"\n[bold yellow]▲ Subsequent AI generation failed ({exc}), "
+                        f"but created files were preserved safely: {', '.join(result.files_created)}[/]\n"
+                    )
+                    return result
                 result.success = False
                 result.error = str(exc)
                 print_error(f"Agent inference failed: {exc}")
@@ -384,22 +381,14 @@ class AutonomousAgentRunner:
                 result.final_response = content
                 break
 
-            # 3. Execute requested actions
+            # 3. Execute requested actions with duplicate-write protection
             tool_outputs: List[Dict[str, Any]] = []
             for act in actions_to_run:
                 name = act["name"]
                 args = act["args"]
-
-                args_preview = ", ".join(
-                    f"{k}='{v}'" if not isinstance(v, str) or len(v) < 35 else f"{k}='{v[:32]}...'"
-                    for k, v in args.items()
-                )
-                console.print(f"  [bold yellow]⚙ Action:[/] [cyan]{name}[/]({args_preview})")
-
-                success, tool_res = execute_tool(name, args, cwd=work_dir)
+                success, tool_res = self._execute_action_with_guards(act, work_dir, written_paths, indent_str="  ")
 
                 if success:
-                    console.print(f"  [bold green]✔[/] {tool_res}")
                     if name == "write_file":
                         result.files_created.append(args.get("path", ""))
                     elif name == "edit_file":
@@ -408,8 +397,6 @@ class AutonomousAgentRunner:
                         result.files_read.append(args.get("path", ""))
                     elif name == "run_command":
                         result.commands_run.append(args.get("command", ""))
-                else:
-                    console.print(f"  [bold red]✖[/] {tool_res}")
 
                 tool_outputs.append(
                     {
@@ -503,6 +490,8 @@ class AutonomousAgentRunner:
         ]
 
         conversation.append({"role": "user", "content": user_input})
+        written_paths: Dict[str, str] = {}
+        completed_files: List[str] = []
 
         step = 0
         while step < self.max_steps:
@@ -631,6 +620,12 @@ class AutonomousAgentRunner:
                         console.print(f"\n{indent_str}[bold yellow]⚠️ No response message received from model.[/bold yellow]\n")
 
             except Exception as exc:
+                if completed_files:
+                    console.print(
+                        f"\n{indent_str}[bold yellow]▲ Files created & verified ({', '.join(completed_files)}), "
+                        f"but subsequent AI generation failed: {exc}[/bold yellow]\n"
+                    )
+                    return
                 if conversation and conversation[-1].get("role") == "user":
                     conversation.pop()
                 raise exc
@@ -729,24 +724,14 @@ class AutonomousAgentRunner:
                     )
                 break
 
-            # Execute actions with verification
+            # Execute actions with verification and duplicate-write protection
             tool_outputs: List[Dict[str, Any]] = []
             for act in actions_to_run:
                 name = act["name"]
                 args = act["args"]
-
-                args_preview = ", ".join(
-                    f"{k}='{v}'" if not isinstance(v, str) or len(v) < 35 else f"{k}='{v[:32]}...'"
-                    for k, v in args.items()
-                )
-                console.print(f"{indent_str}[bold yellow]⚙ Action:[/] [cyan]{name}[/]({args_preview})")
-
-                success, tool_res = execute_tool(name, args, cwd=work_dir)
-
-                if success:
-                    console.print(f"{indent_str}[bold green]✔[/] {tool_res}")
-                else:
-                    console.print(f"{indent_str}[bold red]✖[/] {tool_res}")
+                success, tool_res = self._execute_action_with_guards(act, work_dir, written_paths, indent_str=indent_str)
+                if success and name == "write_file":
+                    completed_files.append(args.get("path", ""))
 
                 tool_outputs.append(
                     {

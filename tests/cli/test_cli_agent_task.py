@@ -93,14 +93,11 @@ def test_extract_action_blocks():
     assert blocks[1]["name"] == "read_file"
 
 
-def test_extract_action_blocks_fallback():
-    # Model text mention with markdown code block
-    text = "The file **demo.py** has been created:\n```python\nprint('demo')\n```"
+def test_extract_action_blocks_ignores_plain_markdown():
+    # Plain markdown code blocks and explanations must NEVER be interpreted as file-writing actions
+    text = "The file **demo.py** has been created:\n```python\nprint('demo')\n```\nSample output:\n```\nhello\n```"
     blocks = extract_action_blocks(text)
-    assert len(blocks) == 1
-    assert blocks[0]["name"] == "write_file"
-    assert blocks[0]["args"]["path"] == "demo.py"
-    assert "print('demo')" in blocks[0]["args"]["content"]
+    assert blocks == []
 
 
 def test_action_prompt_regex():
